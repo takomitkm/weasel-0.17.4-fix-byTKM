@@ -12,10 +12,20 @@ class Deserializer;
 // Kept separate from the numeric field: an invalid version line and a missing
 // one both leave that field at -1, but they mean different things
 // diagnostically.
+//   Missing    no version line before the first business line: a
+//              pre-handshake server; the payload is parsed for compatibility.
+//   Valid      a well-formed version value was read.
+//   Invalid    the version line exists but the value is malformed; the
+//              payload is refused.
+//   Unsupported a well-formed version that differs from
+//              WEASEL_IPC_PROTOCOL_VERSION; the payload is refused.
+//   Truncated  the stream died before even one complete line arrived.
 enum class ProtocolVersionState {
   Missing,
   Valid,
   Invalid,
+  Unsupported,
+  Truncated,
 };
 
 // 解析server回應文本
@@ -50,10 +60,12 @@ struct ResponseParser {
   bool Feed(const std::wstring& line);
 
  private:
-  // Parse the response buffer. Returns whether it terminated cleanly with the
-  // "." line. Deliberately separate from the diagnostics so a truncated
-  // response is still reported.
-  bool _Parse(LPWSTR buffer, UINT length);
+  // Classify one protocol.version value (strict decimal); sets Valid/Invalid
+  // and the numeric field.
+  void _ParseProtocolVersionValue(const std::wstring& value);
+  // Decide whether the payload may be parsed given the advertised version.
+  // Marks an unsupported mismatch; a malformed value is refused as well.
+  bool _ProtocolAllowsPayload();
   // Report the handshake outcome. `parsed_ok` disambiguates an absent version
   // line: a clean response means a pre-handshake server, a failed one means the
   // header never arrived.

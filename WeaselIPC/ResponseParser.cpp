@@ -22,34 +22,141 @@ ResponseParser::ResponseParser(std::wstring* commit,
 }
 
 bool ResponseParser::operator()(LPWSTR buffer, UINT length) {
-  // Keep the parse result and the protocol diagnostics independent. A response
-  // that truncates or fails mid-read is *the* case worth diagnosing, so the
-  // reporting below runs on every exit path, not only on the happy one. An
-  // early `return` here would silently drop exactly those cases.
-  const bool parsed_ok = _Parse(buffer, length);
+  wbufferstream bs(buffer, length);
+  std::wstring line;
+
+  // ---- Phase 1: header. Recognize and validate the protocol header BEFORE
+  // any business payload is deserialized. Only stateless lines are consumed
+  // here: blanks, comments, protocol.* keys. A version that cannot be
+  // trusted (malformed) or is not supported (mismatch) refuses the payload:
+  // nothing below the gate is ever dispatched, so no business value can be
+  // deserialized from an incompatible dialect.
+  while (bs.good()) {
+    std::getline(bs, line);
+    if (!bs.good()) {
+      // Stream died before a complete line arrived; nothing was dispatched.
+      if (protocol_version_state == ProtocolVersionState::Missing)
+        protocol_version_state = ProtocolVersionState::Truncated;
+      _ReportProtocolVersion(false);
+      return false;
+    }
+    if (line.empty() || line[0] == L'#')
+      continue;
+    if (line == L".")
+      break;  // clean end of a header-less response: pre-handshake server
+
+    const std::wstring::size_type sep_pos = line.find_first_of(L'=');
+    const std::wstring root =
+        (sep_pos == std::wstring::npos) ? line : line.substr(0, sep_pos);
+    if (root == L"protocol.version") {
+      _ParseProtocolVersionValue(line.substr(sep_pos + 1));
+      continue;
+    }
+    if (root == L"protocol")
+      continue;  // unknown protocol.* key: ignore, a newer server may add more
+    if (root == L"action") {
+      // Activating deserializers is metadata, not business state, so the
+      // action line stays part of the header phase and the version line may
+      // still follow it.
+      if (!Feed(line)) {
+        _ReportProtocolVersion(false);
+        return false;
+      }
+      continue;
+    }
+
+    // First business line reached: the header phase is over. Gate the
+    // payload on the advertised version before dispatching this line.
+    if (!_ProtocolAllowsPayload()) {
+      _ReportProtocolVersion(false);
+      return false;
+    }
+
+    // ---- Phase 2: payload, starting with the pending business line. ----
+    bool payload_ok = true;
+    for (;;) {
+      // A line that failed to apply (e.g. a malformed boost archive) fails
+      // the whole response. Do not dispatch the remaining lines: a handler
+      // must never see business values that depend on a payload we could
+      // not read.
+      if (!Feed(line)) {
+        payload_ok = false;
+        break;
+      }
+      if (!bs.good()) {
+        // Defensive: the stream died right after the last dispatched line.
+        payload_ok = false;
+        break;
+      }
+      std::getline(bs, line);
+      if (!bs.good()) {
+        // Truncated payload: the response never reached its "." terminator.
+        // That is a failure, not a success (matches the pre-gating parser).
+        payload_ok = false;
+        break;
+      }
+      if (line == L".") {
+        break;  // clean end of response
+      }
+    }
+    _ReportProtocolVersion(payload_ok);
+    return payload_ok;
+  }
+
+  // No business line was seen. Either the response ended cleanly on "." (a
+  // header-less empty response from a pre-handshake server) or the buffer
+  // was empty. The gate still applies: a malformed version line must refuse
+  // the response even when no payload follows it.
+  bool parsed_ok = bs.good() && line == L".";
+  if (!_ProtocolAllowsPayload())
+    parsed_ok = false;
   _ReportProtocolVersion(parsed_ok);
   return parsed_ok;
 }
 
-bool ResponseParser::_Parse(LPWSTR buffer, UINT length) {
-  wbufferstream bs(buffer, length);
-  std::wstring line;
-  while (bs.good()) {
-    std::getline(bs, line);
-    if (!bs.good())
-      break;  // truncated or unreadable; diagnosed by _ReportProtocolVersion
-
-    // file ends
-    if (line == L".")
+void ResponseParser::_ParseProtocolVersionValue(const std::wstring& value) {
+  // Only a plain, non-negative decimal integer is a valid version. wcstol
+  // alone would accept leading whitespace and a sign, letting "-1" collide
+  // with the "absent" sentinel used by the diagnostics below.
+  bool valid = !value.empty();
+  for (wchar_t ch : value) {
+    if (ch < L'0' || ch > L'9') {
+      valid = false;
       break;
-
-    // A line that failed to apply (e.g. a malformed boost archive) fails the
-    // whole response. Do not dispatch the remaining lines: a handler must
-    // never see business values that depend on a payload we could not read.
-    if (!Feed(line))
-      return false;
+    }
   }
-  return bs.good();
+  long parsed = 0;
+  if (valid) {
+    errno = 0;
+    wchar_t* end = nullptr;
+    parsed = wcstol(value.c_str(), &end, 10);
+    // ERANGE catches values beyond long; the INT_MAX cap also covers
+    // platforms where long is wider than the int field.
+    valid = errno != ERANGE && end != value.c_str() && *end == L'\0' &&
+            parsed <= INT_MAX;
+  }
+  if (valid) {
+    protocol_version_state = ProtocolVersionState::Valid;
+    server_protocol_version = static_cast<int>(parsed);
+  } else {
+    protocol_version_state = ProtocolVersionState::Invalid;
+    server_protocol_version = -1;
+  }
+}
+
+bool ResponseParser::_ProtocolAllowsPayload() {
+  // A well-formed version that differs from ours means the peer speaks a
+  // dialect this client cannot validate: refuse the payload instead of
+  // deserializing bytes whose meaning we cannot vouch for. A missing header
+  // means a pre-handshake server and stays allowed for compatibility.
+  if (protocol_version_state == ProtocolVersionState::Valid &&
+      server_protocol_version != WEASEL_IPC_PROTOCOL_VERSION) {
+    protocol_version_state = ProtocolVersionState::Unsupported;
+    return false;
+  }
+  if (protocol_version_state == ProtocolVersionState::Invalid)
+    return false;
+  return true;
 }
 
 void ResponseParser::_ReportProtocolVersion(bool parsed_ok) {
@@ -71,8 +178,17 @@ void ResponseParser::_ReportProtocolVersion(bool parsed_ok) {
   static std::atomic<bool> reported_missing{false};
   static std::atomic<bool> reported_truncated{false};
   static std::atomic<bool> reported_invalid{false};
+  static std::atomic<bool> reported_unsupported{false};
 
-  if (protocol_version_state == ProtocolVersionState::Missing) {
+  if (protocol_version_state == ProtocolVersionState::Truncated) {
+    // The stream died before even one complete line arrived: no header could
+    // exist yet, so this is distinct from an old server.
+    if (!reported_truncated.exchange(true)) {
+      OutputDebugStringW(
+          L"weasel: IPC response truncated before protocol.version "
+          L"(unknown server)\n");
+    }
+  } else if (protocol_version_state == ProtocolVersionState::Missing) {
     // No version line. Either the peer predates the handshake, or the response
     // was cut before the header could be read -- say which one.
     if (parsed_ok) {
@@ -89,15 +205,26 @@ void ResponseParser::_ReportProtocolVersion(bool parsed_ok) {
     }
   } else if (protocol_version_state == ProtocolVersionState::Invalid) {
     // A version line was present but malformed -- a different diagnosis from
-    // an old server that never sends one.
+    // an old server that never sends one. The payload was refused.
     if (!reported_invalid.exchange(true)) {
       OutputDebugStringW(
           L"weasel: IPC response had an invalid "
           "protocol.version value\n");
     }
+  } else if (protocol_version_state == ProtocolVersionState::Unsupported) {
+    // Well-formed but not a dialect this client can validate: the payload was
+    // refused before any deserialization.
+    if (!reported_unsupported.exchange(true)) {
+      const std::wstring msg =
+          L"weasel: IPC protocol version unsupported: client="
+          + std::to_wstring(WEASEL_IPC_PROTOCOL_VERSION) + L" server="
+          + std::to_wstring(server_protocol_version) + L"\n";
+      OutputDebugStringW(msg.c_str());
+    }
   } else if (server_protocol_version != WEASEL_IPC_PROTOCOL_VERSION) {
-    // Gated: a mismatched pair stays mismatched on every response, so this one
-    // sits behind the LogLevel switch instead of spamming the trace.
+    // Valid-but-unmatched should have been rejected as Unsupported; reaching
+    // this line means the gate was bypassed. Keep the old gated trace as a
+    // backstop.
     DEBUG << "weasel: IPC protocol version mismatch: client="
           << WEASEL_IPC_PROTOCOL_VERSION
           << " server=" << server_protocol_version << "\n";
@@ -113,6 +240,12 @@ void ResponseParser::_ReportProtocolVersion(bool parsed_ok) {
         break;
       case ProtocolVersionState::Invalid:
         version_desc = "invalid";
+        break;
+      case ProtocolVersionState::Unsupported:
+        version_desc = "unsupported";
+        break;
+      case ProtocolVersionState::Truncated:
+        version_desc = "truncated";
         break;
       case ProtocolVersionState::Valid:
         version_desc = "valid";
