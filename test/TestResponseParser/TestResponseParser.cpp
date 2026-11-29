@@ -15,6 +15,40 @@
 #include <IpcFaultReporter.h>
 #include <PipeChannel.h>
 #include "../../WeaselIPC/Deserializer.h"
+// Serialize a small CandidateInfo the same way the server does
+// (boost text_woarchive).
+static std::wstring SerializeCandidateInfo(int candies_n,
+                                           int highlighted,
+                                           int current_page,
+                                           int total_pages) {
+  weasel::CandidateInfo info;
+  for (int i = 0; i < candies_n; ++i) {
+    weasel::Text cand;
+    cand.str = L"candidate";
+    info.candies.push_back(cand);
+  }
+  info.highlighted = highlighted;
+  info.currentPage = current_page;
+  info.totalPages = total_pages;
+  std::wstringstream ss;
+  {
+    boost::archive::text_woarchive oa(ss);
+    oa << info;
+  }
+  return ss.str();
+}
+
+// Helper: cut a payload two thirds in and trim back to the last space, so the
+// stream ends between tokens (same recipe as
+// truncated_candidate_transaction_commits_nothing).
+static std::wstring TruncatePayload(const std::wstring& payload) {
+  std::wstring cut = payload;
+  cut.resize(cut.size() * 2 / 3);
+  std::wstring::size_type last_space = cut.rfind(L' ');
+  if (last_space != std::wstring::npos && last_space > 0)
+    cut.resize(last_space);
+  return cut;
+}
 
 void test_1() {
   WCHAR resp[] = L"action=noop\n";
@@ -603,41 +637,6 @@ void version_line_after_action_header_still_gates() {
 // A deserialization failure must reach the response result. operator() is
 // what DoEditSession sees as `ok`, so every case below asserts the parser's
 // own return value: a swallowed exception must not surface as success.
-
-// Helper: serialize a small CandidateInfo payload the same way the server
-// does (boost text_woarchive).
-static std::wstring SerializeCandidateInfo(int candies_n,
-                                           int highlighted,
-                                           int current_page,
-                                           int total_pages) {
-  weasel::CandidateInfo info;
-  for (int i = 0; i < candies_n; ++i) {
-    weasel::Text cand;
-    cand.str = L"candidate";
-    info.candies.push_back(cand);
-  }
-  info.highlighted = highlighted;
-  info.currentPage = current_page;
-  info.totalPages = total_pages;
-  std::wstringstream ss;
-  {
-    boost::archive::text_woarchive oa(ss);
-    oa << info;
-  }
-  return ss.str();
-}
-
-// Helper: cut a payload two thirds in and trim back to the last space, so the
-// stream ends between tokens (same recipe as
-// truncated_candidate_transaction_commits_nothing).
-static std::wstring TruncatePayload(const std::wstring& payload) {
-  std::wstring cut = payload;
-  cut.resize(cut.size() * 2 / 3);
-  std::wstring::size_type last_space = cut.rfind(L' ');
-  if (last_space != std::wstring::npos && last_space > 0)
-    cut.resize(last_space);
-  return cut;
-}
 
 // Requirement 1: a legal CandidateInfo inside a full response parses and the
 // response reports success.
