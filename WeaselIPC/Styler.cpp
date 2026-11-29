@@ -25,9 +25,18 @@ bool Styler::Store(weasel::Deserializer::KeyType const& key,
     if (!TryDeserialize(ia, temp))
       return false;
     sty = temp;
-  } catch (...) {
+  } catch (const std::bad_alloc&) {
     // Stream/archive construction threw: leave the style unchanged.
-    OutputDebugStringW(L"weasel: IPC Styler::Store construction failed\n");
+    ReportIpcFault(IpcFaultCategory::ResourceExhaustion, "Styler::Store",
+                   "std::bad_alloc");
+    return false;
+  } catch (const std::exception& e) {
+    ReportIpcFault(IpcFaultCategory::DeserializeError, "Styler::Store",
+                   e.what());
+    return false;
+  } catch (...) {
+    ReportIpcFault(IpcFaultCategory::UnexpectedException, "Styler::Store",
+                   "non-standard exception");
     return false;
   }
   return true;

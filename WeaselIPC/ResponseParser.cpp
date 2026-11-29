@@ -37,6 +37,9 @@ bool ResponseParser::operator()(LPWSTR buffer, UINT length) {
       // Stream died before a complete line arrived; nothing was dispatched.
       if (protocol_version_state == ProtocolVersionState::Missing)
         protocol_version_state = ProtocolVersionState::Truncated;
+      ReportIpcFault(IpcFaultCategory::ProtocolError, "ResponseParser",
+                     "response truncated before the header",
+                     server_protocol_version);
       _ReportProtocolVersion(false);
       return false;
     }
@@ -52,7 +55,7 @@ bool ResponseParser::operator()(LPWSTR buffer, UINT length) {
       _ParseProtocolVersionValue(line.substr(sep_pos + 1));
       continue;
     }
-    if (root == L"protocol")
+    if (starts_with(line, L"protocol."))
       continue;  // unknown protocol.* key: ignore, a newer server may add more
     if (root == L"action") {
       // Activating deserializers is metadata, not business state, so the
@@ -74,11 +77,13 @@ bool ResponseParser::operator()(LPWSTR buffer, UINT length) {
 
     // ---- Phase 2: payload, starting with the pending business line. ----
     bool payload_ok = true;
+    bool truncated = false;
     for (;;) {
       // A line that failed to apply (e.g. a malformed boost archive) fails
       // the whole response. Do not dispatch the remaining lines: a handler
       // must never see business values that depend on a payload we could
-      // not read.
+      // not read. The failure itself is reported by the deserializer that
+      // rejected the line.
       if (!Feed(line)) {
         payload_ok = false;
         break;
@@ -86,6 +91,7 @@ bool ResponseParser::operator()(LPWSTR buffer, UINT length) {
       if (!bs.good()) {
         // Defensive: the stream died right after the last dispatched line.
         payload_ok = false;
+        truncated = true;
         break;
       }
       std::getline(bs, line);
@@ -93,6 +99,7 @@ bool ResponseParser::operator()(LPWSTR buffer, UINT length) {
         // Truncated payload: the response never reached its "." terminator.
         // That is a failure, not a success (matches the pre-gating parser).
         payload_ok = false;
+        truncated = true;
         break;
       }
       if (line == L".") {
@@ -100,6 +107,10 @@ bool ResponseParser::operator()(LPWSTR buffer, UINT length) {
       }
     }
     _ReportProtocolVersion(payload_ok);
+    if (truncated) {
+      ReportIpcFault(IpcFaultCategory::ProtocolError, "ResponseParser",
+                     "response truncated before '.'", server_protocol_version);
+    }
     return payload_ok;
   }
 
@@ -160,71 +171,54 @@ bool ResponseParser::_ProtocolAllowsPayload() {
 }
 
 void ResponseParser::_ReportProtocolVersion(bool parsed_ok) {
-  // Logging only: never throws, never blocks the host UI thread with a modal
-  // dialog (#1949). This is what makes a half-installed server/client pairing
-  // visible in DebugView instead of surfacing later as an archive exception
-  // inside a TSF callback (#1883).
+  // Reporting goes through the shared fault reporter: categorized, counted,
+  // rate-limited, non-throwing, and non-modal (never blocks the host UI
+  // thread the way the MessageBoxA in issue #1949 did). This is what makes a
+  // half-installed server/client pairing visible in DebugView instead of
+  // surfacing later as an archive exception inside a TSF callback (#1883).
   //
   // DoEditSession builds a fresh ResponseParser for every response, so a
-  // per-instance flag cannot dedupe. Keep one-shot flags at process scope,
-  // keyed by the diagnostic, so an old server does not grow the debug log
-  // with one identical line per keystroke.
-  //
-  // The flags are atomic: more than one TSF thread can parse a response at
-  // the same time, and a plain bool would be a data race (undefined
-  // behavior) even though the only visible effect would be a duplicated
-  // warning. exchange() hands the flag to exactly one caller, so the
-  // one-shot guarantee holds without a lock.
-  static std::atomic<bool> reported_missing{false};
-  static std::atomic<bool> reported_truncated{false};
-  static std::atomic<bool> reported_invalid{false};
-  static std::atomic<bool> reported_unsupported{false};
-
+  // per-instance flag cannot dedupe: the reporter rate-limits per category
+  // at process scope instead.
   if (protocol_version_state == ProtocolVersionState::Truncated) {
     // The stream died before even one complete line arrived: no header could
     // exist yet, so this is distinct from an old server.
-    if (!reported_truncated.exchange(true)) {
-      OutputDebugStringW(
-          L"weasel: IPC response truncated before protocol.version "
-          L"(unknown server)\n");
-    }
+    ReportIpcFault(IpcFaultCategory::ProtocolVersionMismatch, "ResponseParser",
+                   "response truncated before protocol.version",
+                   server_protocol_version);
   } else if (protocol_version_state == ProtocolVersionState::Missing) {
     // No version line. Either the peer predates the handshake, or the response
     // was cut before the header could be read -- say which one.
     if (parsed_ok) {
-      if (!reported_missing.exchange(true)) {
-        OutputDebugStringW(
-            L"weasel: IPC response had no protocol.version (old server?)\n");
-      }
+      ReportIpcFault(IpcFaultCategory::ProtocolVersionMismatch,
+                     "ResponseParser",
+                     "no protocol.version in response (old server?)",
+                     server_protocol_version);
     } else {
-      if (!reported_truncated.exchange(true)) {
-        OutputDebugStringW(
-            L"weasel: IPC response truncated before protocol.version "
-            L"(unknown server)\n");
-      }
+      ReportIpcFault(IpcFaultCategory::ProtocolVersionMismatch,
+                     "ResponseParser",
+                     "response truncated before protocol.version",
+                     server_protocol_version);
     }
   } else if (protocol_version_state == ProtocolVersionState::Invalid) {
     // A version line was present but malformed -- a different diagnosis from
     // an old server that never sends one. The payload was refused.
-    if (!reported_invalid.exchange(true)) {
-      OutputDebugStringW(
-          L"weasel: IPC response had an invalid "
-          "protocol.version value\n");
-    }
+    ReportIpcFault(IpcFaultCategory::ProtocolVersionMismatch, "ResponseParser",
+                   "invalid protocol.version value; payload refused",
+                   server_protocol_version);
   } else if (protocol_version_state == ProtocolVersionState::Unsupported) {
     // Well-formed but not a dialect this client can validate: the payload was
     // refused before any deserialization.
-    if (!reported_unsupported.exchange(true)) {
-      const std::wstring msg =
-          L"weasel: IPC protocol version unsupported: client="
-          + std::to_wstring(WEASEL_IPC_PROTOCOL_VERSION) + L" server="
-          + std::to_wstring(server_protocol_version) + L"\n";
-      OutputDebugStringW(msg.c_str());
-    }
+    ReportIpcFault(IpcFaultCategory::ProtocolVersionMismatch, "ResponseParser",
+                   "unsupported protocol.version; payload refused",
+                   server_protocol_version);
   } else if (server_protocol_version != WEASEL_IPC_PROTOCOL_VERSION) {
     // Valid-but-unmatched should have been rejected as Unsupported; reaching
     // this line means the gate was bypassed. Keep the old gated trace as a
     // backstop.
+    ReportIpcFault(IpcFaultCategory::ProtocolVersionMismatch, "ResponseParser",
+                   "mismatch bypassed the version gate",
+                   server_protocol_version);
     DEBUG << "weasel: IPC protocol version mismatch: client="
           << WEASEL_IPC_PROTOCOL_VERSION
           << " server=" << server_protocol_version << "\n";

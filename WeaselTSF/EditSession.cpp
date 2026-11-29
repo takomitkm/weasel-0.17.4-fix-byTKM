@@ -2,6 +2,9 @@
 #include "WeaselTSF.h"
 #include "CandidateList.h"
 #include "ResponseParser.h"
+#include <IpcFaultReporter.h>
+#include <exception>
+#include <new>
 
 STDMETHODIMP WeaselTSF::DoEditSession(TfEditCookie ec) {
   try {
@@ -68,7 +71,7 @@ STDMETHODIMP WeaselTSF::DoEditSession(TfEditCookie ec) {
     }
 
     return TRUE;
-  } catch (...) {
+  } catch (const std::bad_alloc&) {
     // An exception out of an edit-session callback is delivered to the TSF
     // manager (msctf) and crashes the host process with 0xc000041d. Swallow
     // anything here so a malformed IPC response never takes down the app.
@@ -80,7 +83,16 @@ STDMETHODIMP WeaselTSF::DoEditSession(TfEditCookie ec) {
     // resynchronises it. Host liveness is preferred over that consistency;
     // recovering at each stage is follow-up work and is not covered by this
     // barrier.
-    OutputDebugStringW(L"weasel: DoEditSession swallowed an exception\n");
+    ReportIpcFault(IpcFaultCategory::ResourceExhaustion, "DoEditSession",
+                   "std::bad_alloc");
+    return TRUE;
+  } catch (const std::exception& e) {
+    ReportIpcFault(IpcFaultCategory::HandlerException, "DoEditSession",
+                   e.what());
+    return TRUE;
+  } catch (...) {
+    ReportIpcFault(IpcFaultCategory::UnexpectedException, "DoEditSession",
+                   "exception swallowed at the TSF boundary");
     return TRUE;
   }
 }
