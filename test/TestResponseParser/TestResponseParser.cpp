@@ -312,7 +312,9 @@ void full_response_with_valid_candidate_reports_success() {
   std::wstring resp =
       L"action=ctx\n"
       L"ctx.preedit=valid\n"
-      L"ctx.cand=" + payload + L"\n"
+      L"ctx.cand=" +
+      payload +
+      L"\n"
       L".\n";
 
   std::wstring commit;
@@ -334,7 +336,9 @@ void truncated_candidate_fails_the_whole_response() {
       TruncatePayload(SerializeCandidateInfo(6, 3, 4, 5));
   std::wstring resp =
       L"action=ctx\n"
-      L"ctx.cand=" + payload + L"\n"
+      L"ctx.cand=" +
+      payload +
+      L"\n"
       L".\n";
 
   std::wstring commit;
@@ -383,7 +387,9 @@ void full_response_with_valid_style_reports_success() {
 
   std::wstring resp =
       L"action=style\n"
-      L"style=" + ss.str() + L"\n"
+      L"style=" +
+      ss.str() +
+      L"\n"
       L".\n";
 
   std::wstring commit;
@@ -415,7 +421,9 @@ void truncated_style_fails_the_whole_response_and_keeps_previous_style() {
 
   std::wstring resp =
       L"action=style\n"
-      L"style=" + payload + L"\n"
+      L"style=" +
+      payload +
+      L"\n"
       L".\n";
 
   std::wstring commit;
@@ -470,7 +478,9 @@ void parser_processes_next_valid_response_after_failure() {
   const std::wstring payload = SerializeCandidateInfo(1, 0, 0, 1);
   std::wstring good_resp =
       L"action=ctx\n"
-      L"ctx.cand=" + payload + L"\n"
+      L"ctx.cand=" +
+      payload +
+      L"\n"
       L".\n";
 
   std::wstring commit;
