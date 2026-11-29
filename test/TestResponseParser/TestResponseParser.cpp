@@ -6,6 +6,15 @@
 #include <ResponseParser.h>
 #include <WeaselIPC.h>
 #include <string>
+#include <sstream>
+#include <stdexcept>
+#include <thread>
+#include <vector>
+#include <boost/archive/text_wiarchive.hpp>
+#include <boost/archive/text_woarchive.hpp>
+#include <IpcFaultReporter.h>
+#include <PipeChannel.h>
+#include "../../WeaselIPC/Deserializer.h"
 
 void test_1() {
   WCHAR resp[] = L"action=noop\n";
@@ -475,7 +484,9 @@ void matching_version_parses_the_payload() {
   std::wstring resp =
       L"protocol.version=1\n"
       L"action=ctx\n"
-      L"ctx.cand=" + payload + L"\n"
+      L"ctx.cand=" +
+      payload +
+      L"\n"
       L".\n";
 
   std::wstring commit;
@@ -622,7 +633,9 @@ void full_response_with_valid_candidate_reports_success() {
   std::wstring resp =
       L"action=ctx\n"
       L"ctx.preedit=valid\n"
-      L"ctx.cand=" + payload + L"\n"
+      L"ctx.cand=" +
+      payload +
+      L"\n"
       L".\n";
 
   std::wstring commit;
@@ -644,7 +657,9 @@ void truncated_candidate_fails_the_whole_response() {
       TruncatePayload(SerializeCandidateInfo(6, 3, 4, 5));
   std::wstring resp =
       L"action=ctx\n"
-      L"ctx.cand=" + payload + L"\n"
+      L"ctx.cand=" +
+      payload +
+      L"\n"
       L".\n";
 
   std::wstring commit;
@@ -693,7 +708,9 @@ void full_response_with_valid_style_reports_success() {
 
   std::wstring resp =
       L"action=style\n"
-      L"style=" + ss.str() + L"\n"
+      L"style=" +
+      ss.str() +
+      L"\n"
       L".\n";
 
   std::wstring commit;
@@ -725,7 +742,9 @@ void truncated_style_fails_the_whole_response_and_keeps_previous_style() {
 
   std::wstring resp =
       L"action=style\n"
-      L"style=" + payload + L"\n"
+      L"style=" +
+      payload +
+      L"\n"
       L".\n";
 
   std::wstring commit;
@@ -780,7 +799,9 @@ void parser_processes_next_valid_response_after_failure() {
   const std::wstring payload = SerializeCandidateInfo(1, 0, 0, 1);
   std::wstring good_resp =
       L"action=ctx\n"
-      L"ctx.cand=" + payload + L"\n"
+      L"ctx.cand=" +
+      payload +
+      L"\n"
       L".\n";
 
   std::wstring commit;
@@ -798,6 +819,88 @@ void parser_processes_next_valid_response_after_failure() {
   BOOST_TEST(ctx.cinfo.candies[0].str == L"candidate");
   BOOST_TEST_EQ(0, ctx.cinfo.currentPage);
   BOOST_TEST_EQ(1, ctx.cinfo.totalPages);
+}
+
+// ---- unified fault reporting ----
+// The reporter must count every fault, rate-limit only the output lines,
+// classify bad_alloc separately, and never throw -- including on null inputs
+// and under concurrent reporting.
+
+void fault_reporter_records_and_never_throws() {
+  const std::uint64_t before =
+      weasel::IpcFaultTotal(weasel::IpcFaultCategory::UnexpectedException);
+  // Null site and null reason must be tolerated.
+  weasel::ReportIpcFault(weasel::IpcFaultCategory::UnexpectedException, nullptr,
+                         nullptr);
+  weasel::ReportIpcFault(weasel::IpcFaultCategory::UnexpectedException,
+                         "fault_reporter_records_and_never_throws",
+                         "synthetic fault");
+  BOOST_TEST(weasel::IpcFaultTotal(
+                 weasel::IpcFaultCategory::UnexpectedException) == before + 2);
+}
+
+void fault_reporter_rate_limits_lines_not_counts() {
+  const std::uint64_t before =
+      weasel::IpcFaultTotal(weasel::IpcFaultCategory::UnexpectedException);
+  for (int i = 0; i < 50; ++i) {
+    weasel::ReportIpcFault(weasel::IpcFaultCategory::UnexpectedException,
+                           "fault_reporter_rate_limits_lines_not_counts",
+                           "burst");
+  }
+  // Every occurrence is counted...
+  BOOST_TEST(weasel::IpcFaultTotal(
+                 weasel::IpcFaultCategory::UnexpectedException) == before + 50);
+  // ...while the debug output is capped by the rate limiter (first
+  // kIpcFaultFirstLogged lines, then one per window). Nothing to assert on
+  // the ODS side here; the counter split is observable in a debugger.
+}
+
+void try_deserialize_reports_to_fault_counters() {
+  const std::uint64_t before =
+      weasel::IpcFaultTotal(weasel::IpcFaultCategory::DeserializeError);
+  weasel::CandidateInfo target;
+  std::wstringstream ss(L"not a serialized CandidateInfo");
+  boost::archive::text_wiarchive ia(ss, boost::archive::no_header);
+  BOOST_TEST(!weasel::TryDeserialize(ia, target));
+  BOOST_TEST(weasel::IpcFaultTotal(
+                 weasel::IpcFaultCategory::DeserializeError) == before + 1);
+}
+
+void handler_exception_reaches_fault_counters() {
+  const std::uint64_t before =
+      weasel::IpcFaultTotal(weasel::IpcFaultCategory::HandlerException);
+  weasel::PipeChannel<DWORD> channel(
+      std::wstring(L"\\\\.\\pipe\\weasel-fault-reporter-unused"));
+  bool result = channel.HandleResponseData(
+      [](LPWSTR, UINT) -> bool { throw std::runtime_error("handler fault"); });
+  BOOST_TEST(!result);
+  BOOST_TEST(weasel::IpcFaultTotal(
+                 weasel::IpcFaultCategory::HandlerException) == before + 1);
+}
+
+void fault_reporter_is_thread_safe() {
+  // Several TSF threads can report at the same time; the totals must come
+  // out exact, not racy.
+  const std::uint64_t before =
+      weasel::IpcFaultTotal(weasel::IpcFaultCategory::ResourceExhaustion);
+  constexpr int kThreads = 4;
+  constexpr int kPerThread = 250;
+  {
+    std::vector<std::thread> threads;
+    for (int t = 0; t < kThreads; ++t) {
+      threads.emplace_back([] {
+        for (int i = 0; i < kPerThread; ++i) {
+          weasel::ReportIpcFault(weasel::IpcFaultCategory::ResourceExhaustion,
+                                 "fault_reporter_is_thread_safe", "burst");
+        }
+      });
+    }
+    for (auto& th : threads)
+      th.join();
+  }
+  BOOST_TEST(
+      weasel::IpcFaultTotal(weasel::IpcFaultCategory::ResourceExhaustion) ==
+      before + kThreads * kPerThread);
 }
 
 int _tmain(int argc, _TCHAR* argv[]) {
