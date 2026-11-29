@@ -70,7 +70,7 @@ STDMETHODIMP WeaselTSF::DoEditSession(TfEditCookie ec) {
       _UpdateUI(*context, _status);
     }
 
-    return TRUE;
+    return S_OK;
   } catch (const std::bad_alloc&) {
     // An exception out of an edit-session callback is delivered to the TSF
     // manager (msctf) and crashes the host process with 0xc000041d. Swallow
@@ -83,19 +83,25 @@ STDMETHODIMP WeaselTSF::DoEditSession(TfEditCookie ec) {
     // resynchronises it. Host liveness is preferred over that consistency;
     // recovering at each stage is follow-up work and is not covered by this
     // barrier.
+    //
+    // HRESULT contract (ITfEditSession::DoEditSession, msctf.h): only S_OK
+    // and E_FAIL are documented. With TF_ES_ASYNCDONTCARE (the only flag set
+    // weasel uses, see RequestEditSession call sites) the value reaches
+    // phrSession only when the manager runs the session synchronously, and
+    // the sole consumer in weasel checks it against TF_S_ASYNC, so E_FAIL on
+    // the swallowed path changes no behaviour -- it just stops returning the
+    // undocumented "success" TRUE (1).
     weasel::ReportIpcFault(weasel::IpcFaultCategory::ResourceExhaustion,
-                           "DoEditSession",
-                   "std::bad_alloc");
-    return TRUE;
+                           "DoEditSession", "std::bad_alloc");
+    return E_FAIL;
   } catch (const std::exception& e) {
     weasel::ReportIpcFault(weasel::IpcFaultCategory::HandlerException,
-                           "DoEditSession",
-                   e.what());
-    return TRUE;
+                           "DoEditSession", e.what());
+    return E_FAIL;
   } catch (...) {
     weasel::ReportIpcFault(weasel::IpcFaultCategory::UnexpectedException,
                            "DoEditSession",
-                   "exception swallowed at the TSF boundary");
-    return TRUE;
+                           "exception swallowed at the TSF boundary");
+    return E_FAIL;
   }
 }

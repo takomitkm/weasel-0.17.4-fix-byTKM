@@ -205,6 +205,19 @@ void pipe_channel_swallows_handler_exception() {
   BOOST_TEST(!result);
 }
 
+// After a swallowed handler exception the same channel must keep working:
+// the next edit session (next response) goes through normally.
+void pipe_channel_handler_recovers_after_exception() {
+  weasel::PipeChannel<DWORD> channel(
+      std::wstring(L"\\\\.\\pipe\\weasel-p2-unused"));
+  BOOST_TEST(!channel.HandleResponseData(
+      [](LPWSTR, UINT) -> bool { throw std::runtime_error("first throws"); }));
+  BOOST_TEST(
+      channel.HandleResponseData([](LPWSTR, UINT) -> bool { return true; }));
+  BOOST_TEST(
+      channel.HandleResponseData([](LPWSTR, UINT) -> bool { return true; }));
+}
+
 // The transactional commit in _StoreCand is what actually protects the previous
 // state: this body is a real serialized CandidateInfo cut off well past the
 // archive header, so extraction succeeds for the leading members and only fails
@@ -951,6 +964,7 @@ int _tmain(int argc, _TCHAR* argv[]) {
     malformed_style_keeps_previous_values();
     transactional_store_publishes_valid_archive();
     pipe_channel_swallows_handler_exception();
+    pipe_channel_handler_recovers_after_exception();
     truncated_candidate_transaction_commits_nothing();
     full_response_with_valid_candidate_reports_success();
     truncated_candidate_fails_the_whole_response();
