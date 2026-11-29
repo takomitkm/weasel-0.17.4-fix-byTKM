@@ -266,4 +266,91 @@ try {
   Remove-Item -LiteralPath $stubSource, $stubPath, $backupPath -Force -ErrorAction SilentlyContinue
 }
 
-Write-Output 'Half-install protection verified: stale files replaced, locked files abort, running server stopped, hung /quit force-killed.'
+# --- 6. Old-version residue: shipped DLL residue is replaced, obsolete files ---
+# ---    are removed ----------------------------------------------------------
+# The x64 package ships weasel.dll + weaselx64.dll but never weaselx86.dll,
+# so a file of that name models residue from an older x86+x64 package. The
+# upgrade deletes "$R1\*.*" after stopping the server, so residue must be
+# gone; the shipped weaselx64.dll (the DLL every host process loads) must be
+# replaced even though only the server files were exercised before.
+Write-Output '--- Phase 6: old-version residue ---'
+Stop-WeaselServers -Root $installRoot
+$obsoleteResidue = Join-Path $installRoot 'weaselx86.dll'
+Copy-Item -LiteralPath $staleSource -Destination $obsoleteResidue -Force
+Copy-Item -LiteralPath $staleSource -Destination (Join-Path $installRoot 'weaselx64.dll') -Force
+
+Invoke-Setup $Installer '/S'
+$afterResidue = Get-BinaryState $installRoot
+Compare-BinaryState -Expected $expected -Actual $afterResidue -Context 'Upgrade over x64-DLL residue'
+if (Test-Path -LiteralPath $obsoleteResidue) {
+  throw 'The obsolete residue file weaselx86.dll was not cleaned by the upgrade.'
+}
+Write-Output 'Obsolete residue file removed by the upgrade.'
+
+# --- 7. An interrupted install is recoverable ----------------------------------
+# Simulate a setup that died mid-copy: two critical binaries missing and the
+# uninstall registry key gone. The next install must fully restore the binary
+# set and write the version back.
+Write-Output '--- Phase 7: interrupted install recovery ---'
+Stop-WeaselServers -Root $installRoot
+Remove-Item -LiteralPath (Join-Path $installRoot 'WeaselServer.exe'),
+  (Join-Path $installRoot 'rime.dll') -Force
+if (Test-Path -LiteralPath $uninstallKey) {
+  Remove-Item -LiteralPath $uninstallKey -Recurse -Force
+}
+
+Invoke-Setup $Installer '/S'
+$afterInterrupt = Get-BinaryState $installRoot
+Compare-BinaryState -Expected $expected -Actual $afterInterrupt -Context 'Reinstall after simulated interruption'
+if (-not (Get-DisplayVersion)) {
+  throw 'A recovered install wrote no DisplayVersion.'
+}
+Write-Output 'Interrupted-install state fully recovered.'
+
+# --- 9. Uninstall while the server is running -----------------------------------
+# The uninstaller runs the same StopWeaselServer machinery (un. copy) before
+# deleting anything, so a running server must be stopped and the install
+# must not survive as a half-removed state.
+Write-Output '--- Phase 9: uninstall with a running server ---'
+Stop-WeaselServers -Root $installRoot
+Start-Process -FilePath $serverPath | Out-Null
+$unPids = @()
+$deadline = (Get-Date).AddSeconds(30)
+while ((Get-Date) -lt $deadline -and $unPids.Count -eq 0) {
+  Start-Sleep -Seconds 1
+  $unPids = @(Get-Process -Name 'WeaselServer' -ErrorAction SilentlyContinue |
+      Where-Object { $_.Path -ieq $serverPath } |
+      ForEach-Object { $_.Id })
+}
+if ($unPids.Count -eq 0) {
+  throw 'Could not start WeaselServer for the uninstall test.'
+}
+Write-Output ('Running server before uninstall: ' + ($unPids -join ','))
+
+$uninstaller = Join-Path $installRoot 'uninstall.exe'
+Invoke-Setup $uninstaller '/S'
+# A silent NSIS uninstaller copies itself to %TEMP% and re-executes, so the
+# first process can exit while the real uninstall is still running. The
+# registry key disappearing is the completion signal; poll for it instead of
+# trusting the exit of the first process.
+$unDeadline = (Get-Date).AddSeconds(60)
+while ((Get-Date) -lt $unDeadline -and (Test-Path -LiteralPath $uninstallKey)) {
+  Start-Sleep -Seconds 1
+}
+foreach ($unPid in $unPids) {
+  if (Get-Process -Id $unPid -ErrorAction SilentlyContinue) {
+    throw ('The uninstaller left the server running (pid ' + $unPid + ').')
+  }
+}
+if (Test-Path -LiteralPath $uninstallKey) {
+  throw 'The uninstall registry key survived the uninstall.'
+}
+if (Test-Path -LiteralPath $serverPath) {
+  throw 'A critical binary survived the uninstall.'
+}
+if (Test-Path -LiteralPath $installRoot) {
+  throw ('The install directory survived the uninstall: ' + $installRoot)
+}
+Write-Output 'Uninstall stopped the server and removed the installation.'
+
+Write-Output 'Half-install protection verified: stale files replaced, locked files abort, running server stopped, hung /quit force-killed, residue cleaned, interrupted installs recover, uninstall handles a running server.'
