@@ -83,15 +83,18 @@ STDMETHODIMP WeaselTSF::DoEditSession(TfEditCookie ec) {
     // resynchronises it. Host liveness is preferred over that consistency;
     // recovering at each stage is follow-up work and is not covered by this
     // barrier.
-    ReportIpcFault(IpcFaultCategory::ResourceExhaustion, "DoEditSession",
+    weasel::ReportIpcFault(weasel::IpcFaultCategory::ResourceExhaustion,
+                           "DoEditSession",
                    "std::bad_alloc");
     return TRUE;
   } catch (const std::exception& e) {
-    ReportIpcFault(IpcFaultCategory::HandlerException, "DoEditSession",
+    weasel::ReportIpcFault(weasel::IpcFaultCategory::HandlerException,
+                           "DoEditSession",
                    e.what());
     return TRUE;
   } catch (...) {
-    ReportIpcFault(IpcFaultCategory::UnexpectedException, "DoEditSession",
+    weasel::ReportIpcFault(weasel::IpcFaultCategory::UnexpectedException,
+                           "DoEditSession",
                    "exception swallowed at the TSF boundary");
     return TRUE;
   }
