@@ -427,14 +427,152 @@ void repeated_responses_classify_independently() {
              weasel::ProtocolVersionState::Missing);
 
   weasel::ResponseParser second(&commit, &ctx, &status);
-  BOOST_TEST(second(bad_version, wcslen(bad_version)));
+  // Since the version gate moved ahead of the payload phase, a malformed
+  // version value refuses the whole response: the lines after it are never
+  // dispatched (was: parsed anyway and only diagnosed).
+  BOOST_TEST(!second(bad_version, wcslen(bad_version)));
   BOOST_TEST(second.protocol_version_state ==
              weasel::ProtocolVersionState::Invalid);
+  BOOST_TEST(commit.empty());
 
   weasel::ResponseParser third(&commit, &ctx, &status);
   BOOST_TEST(third(old_server, wcslen(old_server)));
   BOOST_TEST(third.protocol_version_state ==
              weasel::ProtocolVersionState::Missing);
+}
+
+// ---- version gating: the payload is refused before any deserialization ----
+
+// A well-formed but unknown version refuses the payload: the business lines
+// after the header are never dispatched, not even the valid ones.
+void unsupported_version_refuses_the_payload() {
+  std::wstring resp =
+      L"protocol.version=42\n"
+      L"action=ctx,status\n"
+      L"ctx.preedit=should-not-apply\n"
+      L"status.composing=1\n"
+      L".\n";
+
+  std::wstring commit;
+  weasel::Context ctx;
+  weasel::Status status;
+  status.composing = false;
+
+  weasel::ResponseParser parser(&commit, &ctx, &status);
+  BOOST_TEST(!parser(&resp[0], (UINT)resp.size()));
+  BOOST_TEST(parser.protocol_version_state ==
+             weasel::ProtocolVersionState::Unsupported);
+  BOOST_TEST_EQ(42, parser.server_protocol_version);
+  // Nothing below the header was deserialized.
+  BOOST_TEST(ctx.preedit.empty());
+  BOOST_TEST(!status.composing);
+  BOOST_TEST(commit.empty());
+}
+
+// The matching version parses normally.
+void matching_version_parses_the_payload() {
+  const std::wstring payload = SerializeCandidateInfo(1, 0, 0, 1);
+  std::wstring resp =
+      L"protocol.version=1\n"
+      L"action=ctx\n"
+      L"ctx.cand=" + payload + L"\n"
+      L".\n";
+
+  std::wstring commit;
+  weasel::Context ctx;
+  weasel::Status status;
+
+  weasel::ResponseParser parser(&commit, &ctx, &status);
+  BOOST_TEST(parser(&resp[0], (UINT)resp.size()));
+  BOOST_TEST(parser.protocol_version_state ==
+             weasel::ProtocolVersionState::Valid);
+  BOOST_TEST_EQ(WEASEL_IPC_PROTOCOL_VERSION, parser.server_protocol_version);
+  BOOST_ASSERT(1 == ctx.cinfo.candies.size());
+}
+
+// A malformed version value refuses the payload as well: nothing after the
+// header is dispatched.
+void malformed_version_refuses_the_payload() {
+  std::wstring resp =
+      L"protocol.version=1x\n"
+      L"action=ctx\n"
+      L"ctx.preedit=should-not-apply\n"
+      L".\n";
+
+  std::wstring commit;
+  weasel::Context ctx;
+  weasel::Status status;
+
+  weasel::ResponseParser parser(&commit, &ctx, &status);
+  BOOST_TEST(!parser(&resp[0], (UINT)resp.size()));
+  BOOST_TEST(parser.protocol_version_state ==
+             weasel::ProtocolVersionState::Invalid);
+  BOOST_TEST(ctx.preedit.empty());
+}
+
+// An empty version value is malformed, not missing.
+void empty_version_value_is_invalid_and_refuses_the_payload() {
+  std::wstring resp =
+      L"protocol.version=\n"
+      L"action=ctx\n"
+      L"ctx.preedit=should-not-apply\n"
+      L".\n";
+
+  std::wstring commit;
+  weasel::Context ctx;
+  weasel::Status status;
+
+  weasel::ResponseParser parser(&commit, &ctx, &status);
+  BOOST_TEST(!parser(&resp[0], (UINT)resp.size()));
+  BOOST_TEST(parser.protocol_version_state ==
+             weasel::ProtocolVersionState::Invalid);
+  BOOST_TEST(ctx.preedit.empty());
+}
+
+// A stream that dies before even one complete line is reported as truncated,
+// not as an old server.
+void truncated_stream_before_header_is_reported() {
+  WCHAR resp[] = L"protocol.version=1";  // no newline: the line never completes
+  std::wstring commit;
+  weasel::Context ctx;
+  weasel::Status status;
+
+  weasel::ResponseParser parser(&commit, &ctx, &status);
+  BOOST_TEST(!parser(resp, (UINT)wcslen(resp)));
+  BOOST_TEST(parser.protocol_version_state ==
+             weasel::ProtocolVersionState::Truncated);
+  BOOST_TEST(ctx.empty());
+}
+
+// The header phase keeps scanning until the first business line, so a version
+// line that arrives after the action header still gates the payload.
+void version_line_after_action_header_still_gates() {
+  std::wstring refused =
+      L"action=ctx\n"
+      L"protocol.version=42\n"
+      L"ctx.preedit=should-not-apply\n"
+      L".\n";
+  std::wstring accepted =
+      L"action=ctx\n"
+      L"protocol.version=1\n"
+      L"ctx.preedit=fine\n"
+      L".\n";
+
+  std::wstring commit;
+  weasel::Context ctx;
+  weasel::Status status;
+
+  weasel::ResponseParser first(&commit, &ctx, &status);
+  BOOST_TEST(!first(&refused[0], (UINT)refused.size()));
+  BOOST_TEST(first.protocol_version_state ==
+             weasel::ProtocolVersionState::Unsupported);
+  BOOST_TEST(ctx.preedit.empty());
+
+  weasel::ResponseParser second(&commit, &ctx, &status);
+  BOOST_TEST(second(&accepted[0], (UINT)accepted.size()));
+  BOOST_TEST(second.protocol_version_state ==
+             weasel::ProtocolVersionState::Valid);
+  BOOST_TEST(ctx.preedit.str == L"fine");
 }
 
 // ---- response-level error propagation ----
@@ -678,6 +816,12 @@ int _tmain(int argc, _TCHAR* argv[]) {
     truncated_response_keeps_protocol_version();
     truncation_before_version_line_is_distinguished();
     repeated_responses_classify_independently();
+    unsupported_version_refuses_the_payload();
+    matching_version_parses_the_payload();
+    malformed_version_refuses_the_payload();
+    empty_version_value_is_invalid_and_refuses_the_payload();
+    truncated_stream_before_header_is_reported();
+    version_line_after_action_header_still_gates();
   } else {
     test_1();
     test_2();
@@ -693,21 +837,12 @@ int _tmain(int argc, _TCHAR* argv[]) {
     truncated_response_keeps_protocol_version();
     truncation_before_version_line_is_distinguished();
     repeated_responses_classify_independently();
-  } else {
-    test_1();
-    test_2();
-    test_3();
-    test_4();
-    protocol_version_line_is_parsed();
-    protocol_version_reported_verbatim();
-    absent_protocol_version_is_minus_one();
-    malformed_protocol_version_is_invalid();
-    non_decimal_protocol_version_is_absent();
-    out_of_range_protocol_version_is_absent();
-    handshake_line_does_not_disturb_action_parsing();
-    truncated_response_keeps_protocol_version();
-    truncation_before_version_line_is_distinguished();
-    repeated_responses_classify_independently();
+    unsupported_version_refuses_the_payload();
+    matching_version_parses_the_payload();
+    malformed_version_refuses_the_payload();
+    empty_version_value_is_invalid_and_refuses_the_payload();
+    truncated_stream_before_header_is_reported();
+    version_line_after_action_header_still_gates();
     try_deserialize_reports_failure_without_transaction();
     malformed_ctx_cand_keeps_previous_cinfo();
     malformed_style_keeps_previous_values();
