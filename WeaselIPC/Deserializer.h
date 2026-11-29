@@ -32,7 +32,13 @@ class Deserializer {
 
   Deserializer(ResponseParser* pTarget) : m_pTarget(pTarget) {}
   virtual ~Deserializer() {}
-  virtual void Store(KeyType const& key, std::wstring const& value) {}
+  // Apply one "key=value" line. Returns false when the line could not be
+  // applied (e.g. a malformed boost archive payload). The parser treats that
+  // as a failure of the whole response instead of reporting a partial
+  // success, and stops dispatching the lines that follow.
+  virtual bool Store(KeyType const& key, std::wstring const& value) {
+    return true;
+  }
 
   static void Initialize(ResponseParser* pTarget);
   static void Define(std::wstring const& action, Factory factory);

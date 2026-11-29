@@ -13,11 +13,12 @@ Committer::Committer(ResponseParser* pTarget) : Deserializer(pTarget) {}
 
 Committer::~Committer() {}
 
-void Committer::Store(Deserializer::KeyType const& key,
+bool Committer::Store(Deserializer::KeyType const& key,
                       std::wstring const& value) {
   if (!m_pTarget->p_commit)
-    return;
+    return true;
   if (key.size() == 1) {
     *m_pTarget->p_commit = unescape_string(value);
   }
+  return true;
 }

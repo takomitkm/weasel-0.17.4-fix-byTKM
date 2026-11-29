@@ -18,25 +18,26 @@ ContextUpdater::ContextUpdater(ResponseParser* pTarget)
 
 ContextUpdater::~ContextUpdater() {}
 
-void ContextUpdater::Store(Deserializer::KeyType const& k,
+bool ContextUpdater::Store(Deserializer::KeyType const& k,
                            std::wstring const& value) {
   if (!m_pTarget->p_context || k.size() < 2)
-    return;
+    return true;
 
   if (k[1] == L"preedit") {
     _StoreText(m_pTarget->p_context->preedit, k, value);
-    return;
+    return true;
   }
 
   if (k[1] == L"aux") {
     _StoreText(m_pTarget->p_context->aux, k, value);
-    return;
+    return true;
   }
 
   if (k[1] == L"cand") {
-    _StoreCand(k, value);
-    return;
+    return _StoreCand(k, value);
   }
+
+  return true;
 }
 
 void ContextUpdater::_StoreText(Text& target,
@@ -68,7 +69,7 @@ void ContextUpdater::_StoreText(Text& target,
   }
 }
 
-void ContextUpdater::_StoreCand(Deserializer::KeyType k,
+bool ContextUpdater::_StoreCand(Deserializer::KeyType k,
                                 std::wstring const& value) {
   CandidateInfo& cinfo = m_pTarget->p_context->cinfo;
   try {
@@ -77,17 +78,18 @@ void ContextUpdater::_StoreCand(Deserializer::KeyType k,
     // Deserialize into a temporary and publish it only on full success. A
     // failed ia >> t can leave the target half-updated; TryDeserialize now
     // reports that via its bool result, so cinfo is never polluted by a partial
-    // candidate.
+    // candidate. The failure is also reported to the parser so the whole
+    // response fails instead of being misreported as success.
     CandidateInfo temp = cinfo;
     if (!TryDeserialize(ia, temp))
-      return;
+      return false;
     cinfo = temp;
   } catch (...) {
     // Stream/archive construction threw: leave cinfo untouched instead of
     // letting the exception escape into the TSF callback.
     OutputDebugStringW(
         L"weasel: IPC ContextUpdater::_StoreCand construction failed\n");
-    return;
+    return false;
   }
 
   for (auto& cand : cinfo.candies)
@@ -96,6 +98,7 @@ void ContextUpdater::_StoreCand(Deserializer::KeyType k,
     lalel.str = unescape_string(lalel.str);
   for (auto& comment : cinfo.comments)
     comment.str = unescape_string(comment.str);
+  return true;
 }
 
 // StatusUpdater
@@ -108,35 +111,37 @@ StatusUpdater::StatusUpdater(ResponseParser* pTarget) : Deserializer(pTarget) {}
 
 StatusUpdater::~StatusUpdater() {}
 
-void StatusUpdater::Store(Deserializer::KeyType const& k,
+bool StatusUpdater::Store(Deserializer::KeyType const& k,
                           std::wstring const& value) {
   if (!m_pTarget->p_status || k.size() < 2)
-    return;
+    return true;
 
   bool bool_value = (!value.empty() && value != L"0");
 
   if (k[1] == L"schema_id") {
     m_pTarget->p_status->schema_id = value;
-    return;
+    return true;
   }
 
   if (k[1] == L"ascii_mode") {
     m_pTarget->p_status->ascii_mode = bool_value;
-    return;
+    return true;
   }
 
   if (k[1] == L"composing") {
     m_pTarget->p_status->composing = bool_value;
-    return;
+    return true;
   }
 
   if (k[1] == L"disabled") {
     m_pTarget->p_status->disabled = bool_value;
-    return;
+    return true;
   }
 
   if (k[1] == L"full_shape") {
     m_pTarget->p_status->full_shape = bool_value;
-    return;
+    return true;
   }
+
+  return true;
 }

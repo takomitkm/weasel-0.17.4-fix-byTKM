@@ -6,7 +6,7 @@ class Configurator : public weasel::Deserializer {
   Configurator(weasel::ResponseParser* pTarget);
   virtual ~Configurator();
   // store data
-  virtual void Store(weasel::Deserializer::KeyType const& key,
+  virtual bool Store(weasel::Deserializer::KeyType const& key,
                      std::wstring const& value);
   // factory method
   static weasel::Deserializer::Ptr Create(weasel::ResponseParser* pTarget);
