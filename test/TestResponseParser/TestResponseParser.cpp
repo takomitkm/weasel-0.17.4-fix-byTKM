@@ -265,6 +265,231 @@ void truncated_candidate_transaction_commits_nothing() {
   BOOST_TEST(ctx.cinfo == before);
 }
 
+// ---- response-level error propagation ----
+// A deserialization failure must reach the response result. operator() is
+// what DoEditSession sees as `ok`, so every case below asserts the parser's
+// own return value: a swallowed exception must not surface as success.
+
+// Helper: serialize a small CandidateInfo payload the same way the server
+// does (boost text_woarchive).
+static std::wstring SerializeCandidateInfo(int candies_n,
+                                           int highlighted,
+                                           int current_page,
+                                           int total_pages) {
+  weasel::CandidateInfo info;
+  for (int i = 0; i < candies_n; ++i) {
+    weasel::Text cand;
+    cand.str = L"candidate";
+    info.candies.push_back(cand);
+  }
+  info.highlighted = highlighted;
+  info.currentPage = current_page;
+  info.totalPages = total_pages;
+  std::wstringstream ss;
+  {
+    boost::archive::text_woarchive oa(ss);
+    oa << info;
+  }
+  return ss.str();
+}
+
+// Helper: cut a payload two thirds in and trim back to the last space, so the
+// stream ends between tokens (same recipe as
+// truncated_candidate_transaction_commits_nothing).
+static std::wstring TruncatePayload(const std::wstring& payload) {
+  std::wstring cut = payload;
+  cut.resize(cut.size() * 2 / 3);
+  std::wstring::size_type last_space = cut.rfind(L' ');
+  if (last_space != std::wstring::npos && last_space > 0)
+    cut.resize(last_space);
+  return cut;
+}
+
+// Requirement 1: a legal CandidateInfo inside a full response parses and the
+// response reports success.
+void full_response_with_valid_candidate_reports_success() {
+  const std::wstring payload = SerializeCandidateInfo(2, 1, 0, 1);
+  std::wstring resp =
+      L"action=ctx\n"
+      L"ctx.preedit=valid\n"
+      L"ctx.cand=" + payload + L"\n"
+      L".\n";
+
+  std::wstring commit;
+  weasel::Context ctx;
+  weasel::Status status;
+  weasel::ResponseParser parser(&commit, &ctx, &status);
+
+  BOOST_TEST(parser(&resp[0], (UINT)resp.size()));
+  BOOST_TEST(ctx.preedit.str == L"valid");
+  BOOST_ASSERT(2 == ctx.cinfo.candies.size());
+  BOOST_TEST_EQ(1, ctx.cinfo.highlighted);
+  BOOST_TEST_EQ(1, ctx.cinfo.totalPages);
+}
+
+// Requirement 2 + 7: a truncated CandidateInfo fails the WHOLE response and
+// the previous cinfo is untouched.
+void truncated_candidate_fails_the_whole_response() {
+  const std::wstring payload =
+      TruncatePayload(SerializeCandidateInfo(6, 3, 4, 5));
+  std::wstring resp =
+      L"action=ctx\n"
+      L"ctx.cand=" + payload + L"\n"
+      L".\n";
+
+  std::wstring commit;
+  weasel::Context ctx;
+  weasel::Status status;
+  weasel::Text keep;
+  keep.str = L"keep me";
+  ctx.cinfo.candies.push_back(keep);
+  ctx.cinfo.currentPage = 9;
+  const weasel::CandidateInfo before = ctx.cinfo;
+
+  weasel::ResponseParser parser(&commit, &ctx, &status);
+  BOOST_TEST(!parser(&resp[0], (UINT)resp.size()));
+  BOOST_TEST(ctx.cinfo == before);
+}
+
+// Requirement 3: garbage instead of a serialized archive fails the whole
+// response.
+void garbage_candidate_fails_the_whole_response() {
+  std::wstring resp =
+      L"action=ctx\n"
+      L"ctx.cand=not-a-boost-archive\n"
+      L".\n";
+
+  std::wstring commit;
+  weasel::Context ctx;
+  weasel::Status status;
+  const weasel::CandidateInfo before = ctx.cinfo;
+
+  weasel::ResponseParser parser(&commit, &ctx, &status);
+  BOOST_TEST(!parser(&resp[0], (UINT)resp.size()));
+  BOOST_TEST(ctx.cinfo == before);
+}
+
+// Requirement 4: a legal UIStyle inside a full response parses and reports
+// success.
+void full_response_with_valid_style_reports_success() {
+  weasel::UIStyle expected;
+  expected.font_point = 21;
+  expected.font_face = L"test-face";
+  std::wstringstream ss;
+  {
+    boost::archive::text_woarchive oa(ss);
+    oa << expected;
+  }
+
+  std::wstring resp =
+      L"action=style\n"
+      L"style=" + ss.str() + L"\n"
+      L".\n";
+
+  std::wstring commit;
+  weasel::Context ctx;
+  weasel::Status status;
+  weasel::UIStyle style;
+  style.font_point = 12;
+  style.font_face = L"original-face";
+
+  weasel::ResponseParser parser(&commit, &ctx, &status, NULL, &style);
+  BOOST_TEST(parser(&resp[0], (UINT)resp.size()));
+  BOOST_TEST_EQ(21, style.font_point);
+  BOOST_TEST(style.font_face == L"test-face");
+}
+
+// Requirement 5 + 7: a truncated UIStyle fails the whole response and keeps
+// the previous style values.
+void truncated_style_fails_the_whole_response_and_keeps_previous_style() {
+  weasel::UIStyle newer;
+  newer.font_point = 21;
+  newer.font_face = L"test-face";
+  std::wstringstream ss;
+  {
+    boost::archive::text_woarchive oa(ss);
+    oa << newer;
+  }
+  std::wstring payload = TruncatePayload(ss.str());
+  BOOST_ASSERT(payload.size() > 20);
+
+  std::wstring resp =
+      L"action=style\n"
+      L"style=" + payload + L"\n"
+      L".\n";
+
+  std::wstring commit;
+  weasel::Context ctx;
+  weasel::Status status;
+  weasel::UIStyle style;
+  style.font_point = 12;
+  style.font_face = L"original-face";
+
+  weasel::ResponseParser parser(&commit, &ctx, &status, NULL, &style);
+  BOOST_TEST(!parser(&resp[0], (UINT)resp.size()));
+  BOOST_TEST_EQ(12, style.font_point);
+  BOOST_TEST(style.font_face == L"original-face");
+}
+
+// Requirements 6 + 8: lines before the failing line keep their effects, the
+// failing line commits nothing, and lines after it are never dispatched.
+void failed_line_stops_processing_and_keeps_valid_prefix() {
+  std::wstring resp =
+      L"action=ctx,status,commit\n"
+      L"ctx.preedit=valid-prefix\n"
+      L"ctx.cand=not-a-boost-archive\n"
+      L"status.composing=1\n"
+      L"commit=should-not-commit\n"
+      L".\n";
+
+  std::wstring commit;
+  weasel::Context ctx;
+  weasel::Status status;
+  status.composing = false;
+  ctx.cinfo.currentPage = 9;
+
+  weasel::ResponseParser parser(&commit, &ctx, &status);
+  BOOST_TEST(!parser(&resp[0], (UINT)resp.size()));
+  // Valid prefix survives.
+  BOOST_TEST(ctx.preedit.str == L"valid-prefix");
+  // The failing ctx.cand committed nothing.
+  BOOST_TEST(ctx.cinfo.candies.empty());
+  BOOST_TEST_EQ(9, ctx.cinfo.currentPage);
+  // Lines after the failure were never dispatched.
+  BOOST_TEST(!status.composing);
+  BOOST_TEST(commit.empty());
+}
+
+// Requirement 9: the next valid response is processed normally after a
+// failed one; the failure leaves no sticky state in the target objects.
+void parser_processes_next_valid_response_after_failure() {
+  std::wstring bad_resp =
+      L"action=ctx\n"
+      L"ctx.cand=not-a-boost-archive\n"
+      L".\n";
+  const std::wstring payload = SerializeCandidateInfo(1, 0, 0, 1);
+  std::wstring good_resp =
+      L"action=ctx\n"
+      L"ctx.cand=" + payload + L"\n"
+      L".\n";
+
+  std::wstring commit;
+  weasel::Context ctx;
+  weasel::Status status;
+  ctx.cinfo.currentPage = 7;
+
+  weasel::ResponseParser parser1(&commit, &ctx, &status);
+  BOOST_TEST(!parser1(&bad_resp[0], (UINT)bad_resp.size()));
+  BOOST_TEST(ctx.cinfo.candies.empty());
+
+  weasel::ResponseParser parser2(&commit, &ctx, &status);
+  BOOST_TEST(parser2(&good_resp[0], (UINT)good_resp.size()));
+  BOOST_ASSERT(1 == ctx.cinfo.candies.size());
+  BOOST_TEST(ctx.cinfo.candies[0].str == L"candidate");
+  BOOST_TEST_EQ(0, ctx.cinfo.currentPage);
+  BOOST_TEST_EQ(1, ctx.cinfo.totalPages);
+}
+
 int _tmain(int argc, _TCHAR* argv[]) {
   test_1();
   test_2();
@@ -276,6 +501,13 @@ int _tmain(int argc, _TCHAR* argv[]) {
   transactional_store_publishes_valid_archive();
   pipe_channel_swallows_handler_exception();
   truncated_candidate_transaction_commits_nothing();
+  full_response_with_valid_candidate_reports_success();
+  truncated_candidate_fails_the_whole_response();
+  garbage_candidate_fails_the_whole_response();
+  full_response_with_valid_style_reports_success();
+  truncated_style_fails_the_whole_response_and_keeps_previous_style();
+  failed_line_stops_processing_and_keeps_valid_prefix();
+  parser_processes_next_valid_response_after_failure();
 
   system("pause");
   return boost::report_errors();
