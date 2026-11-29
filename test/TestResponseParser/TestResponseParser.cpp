@@ -912,7 +912,7 @@ void fault_reporter_is_thread_safe() {
   {
     std::vector<std::thread> threads;
     for (int t = 0; t < kThreads; ++t) {
-      threads.emplace_back([] {
+      threads.emplace_back([kPerThread] {
         for (int i = 0; i < kPerThread; ++i) {
           weasel::ReportIpcFault(weasel::IpcFaultCategory::ResourceExhaustion,
                                  "fault_reporter_is_thread_safe", "burst");
