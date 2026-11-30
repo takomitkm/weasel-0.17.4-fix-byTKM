@@ -6,7 +6,7 @@ class ActionLoader : public weasel::Deserializer {
   ActionLoader(weasel::ResponseParser* pTarget);
   virtual ~ActionLoader();
   // store data
-  virtual void Store(weasel::Deserializer::KeyType const& key,
+  virtual bool Store(weasel::Deserializer::KeyType const& key,
                      std::wstring const& value);
   // factory method
   static weasel::Deserializer::Ptr Create(weasel::ResponseParser* pTarget);

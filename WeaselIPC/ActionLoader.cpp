@@ -14,7 +14,7 @@ ActionLoader::ActionLoader(ResponseParser* pTarget) : Deserializer(pTarget) {}
 
 ActionLoader::~ActionLoader() {}
 
-void ActionLoader::Store(Deserializer::KeyType const& key,
+bool ActionLoader::Store(Deserializer::KeyType const& key,
                          std::wstring const& value) {
   if (key.size() == 1)  // no extention parts
   {
@@ -28,4 +28,7 @@ void ActionLoader::Store(Deserializer::KeyType const& key,
                     Deserializer::Require(action, m_pTarget);
                   });
   }
+  // Unknown action names stay ignorable on purpose: a newer server may list
+  // actions this client does not know about.
+  return true;
 }
