@@ -4,6 +4,7 @@
 #include <Windows.h>
 #include <resource.h>
 #include <WeaselUtility.h>
+#include <IpcFaultReporter.h>
 
 namespace weasel {
 class PipeServer : public PipeChannel<DWORD, PipeMessage> {
@@ -449,6 +450,12 @@ void PipeServer::_ProcessPipeThread(HANDLE pipe, ServerHandler const& handler) {
       handler(msg, [this, pipe](Msg resp) { _Send(pipe, resp); });
     }
   } catch (...) {
+    // A failed client connection is closed; the listener keeps
+    // accepting. Report it so repeated client failures are visible
+    // in the diagnostics instead of silent thread churn.
+    ReportIpcFault(IpcFaultCategory::PipeError,
+                   "PipeServer::_ProcessPipeThread",
+                   "client connection failed and was closed");
     _FinalizePipe(pipe);
   }
 }

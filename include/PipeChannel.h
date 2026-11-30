@@ -2,6 +2,8 @@
 #include <string>
 #include <memory>
 #include <windows.h>
+#include <exception>
+#include <IpcFaultReporter.h>
 #include <boost/interprocess/streams/bufferstream.hpp>
 #include <boost/thread.hpp>
 #include <boost/thread/tss.hpp>
@@ -142,9 +144,26 @@ class PipeChannel : public PipeChannelBase {
       return false;
     }
 
-    // Use whole buffer to receive data in client
-    return handler((LPWSTR)_GetContext()->buffer.get(),
-                   (UINT)(buff_size * sizeof(char) / sizeof(wchar_t)));
+    // The handler (ResponseParser) parses IPC payloads and may throw, e.g. on a
+    // version/ABI mismatch between WeaselServer.exe and weasel.dll. Never let
+    // that escape the caller (the host UI thread) -> 0xc000041d.
+    try {
+      return handler((LPWSTR)_GetContext()->buffer.get(),
+                     (UINT)(buff_size * sizeof(char) / sizeof(wchar_t)));
+    } catch (const std::bad_alloc&) {
+      ReportIpcFault(IpcFaultCategory::ResourceExhaustion,
+                     "PipeChannel::HandleResponseData", "std::bad_alloc");
+      return false;
+    } catch (const std::exception& e) {
+      ReportIpcFault(IpcFaultCategory::HandlerException,
+                     "PipeChannel::HandleResponseData", e.what());
+      return false;
+    } catch (...) {
+      ReportIpcFault(IpcFaultCategory::UnexpectedException,
+                     "PipeChannel::HandleResponseData",
+                     "non-standard exception");
+      return false;
+    }
   }
 
  protected:
