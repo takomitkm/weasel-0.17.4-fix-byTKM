@@ -254,6 +254,7 @@ HWND CCandidateList::_GetActiveWnd() {
   _pContextDocument = nullptr;
 
   if (pThreadMgr != nullptr && SUCCEEDED(pThreadMgr->GetFocus(&pDocumentMgr)) &&
+      pDocumentMgr != nullptr &&
       SUCCEEDED(pDocumentMgr->GetTop(&pContext)) &&
       SUCCEEDED(pContext->GetActiveView(&pContextView))) {
     // Set current context
