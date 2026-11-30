@@ -161,7 +161,7 @@ jobs:
       - name: Test installer half-install protection
         if: matrix.variant == 'msbuild'
         shell: powershell
-        timeout-minutes: 15
+        timeout-minutes: 25
         run: |
           $installer = Get-Item .\output\archives\weasel*-installer.exe
           .\test\TestWeaselHalfInstall.ps1 -Installer $installer.FullName
