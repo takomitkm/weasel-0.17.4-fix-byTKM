@@ -4,16 +4,51 @@
 #include "stdafx.h"
 #include <boost/detail/lightweight_test.hpp>
 #include <ResponseParser.h>
+#include <WeaselIPC.h>
 #include <string>
-
-// P2 regression tests: malformed IPC payloads must not throw across the
-// TSF callback boundary, and must not publish a half-deserialized object.
 #include <sstream>
 #include <stdexcept>
+#include <thread>
+#include <vector>
 #include <boost/archive/text_wiarchive.hpp>
 #include <boost/archive/text_woarchive.hpp>
+#include <IpcFaultReporter.h>
 #include <PipeChannel.h>
 #include "../../WeaselIPC/Deserializer.h"
+// Serialize a small CandidateInfo the same way the server does
+// (boost text_woarchive).
+static std::wstring SerializeCandidateInfo(int candies_n,
+                                           int highlighted,
+                                           int current_page,
+                                           int total_pages) {
+  weasel::CandidateInfo info;
+  for (int i = 0; i < candies_n; ++i) {
+    weasel::Text cand;
+    cand.str = L"candidate";
+    info.candies.push_back(cand);
+  }
+  info.highlighted = highlighted;
+  info.currentPage = current_page;
+  info.totalPages = total_pages;
+  std::wstringstream ss;
+  {
+    boost::archive::text_woarchive oa(ss);
+    oa << info;
+  }
+  return ss.str();
+}
+
+// Helper: cut a payload two thirds in and trim back to the last space, so the
+// stream ends between tokens (same recipe as
+// truncated_candidate_transaction_commits_nothing).
+static std::wstring TruncatePayload(const std::wstring& payload) {
+  std::wstring cut = payload;
+  cut.resize(cut.size() * 2 / 3);
+  std::wstring::size_type last_space = cut.rfind(L' ');
+  if (last_space != std::wstring::npos && last_space > 0)
+    cut.resize(last_space);
+  return cut;
+}
 
 void test_1() {
   WCHAR resp[] = L"action=noop\n";
@@ -216,6 +251,19 @@ void pipe_channel_swallows_handler_exception() {
   BOOST_TEST(!result);
 }
 
+// After a swallowed handler exception the same channel must keep working:
+// the next edit session (next response) goes through normally.
+void pipe_channel_handler_recovers_after_exception() {
+  weasel::PipeChannel<DWORD> channel(
+      std::wstring(L"\\\\.\\pipe\\weasel-p2-unused"));
+  BOOST_TEST(!channel.HandleResponseData(
+      [](LPWSTR, UINT) -> bool { throw std::runtime_error("first throws"); }));
+  BOOST_TEST(
+      channel.HandleResponseData([](LPWSTR, UINT) -> bool { return true; }));
+  BOOST_TEST(
+      channel.HandleResponseData([](LPWSTR, UINT) -> bool { return true; }));
+}
+
 // The transactional commit in _StoreCand is what actually protects the previous
 // state: this body is a real serialized CandidateInfo cut off well past the
 // archive header, so extraction succeeds for the leading members and only fails
@@ -265,45 +313,342 @@ void truncated_candidate_transaction_commits_nothing() {
   BOOST_TEST(ctx.cinfo == before);
 }
 
+// ---- Protocol version handshake (fix/ipc-version-handshake) ----
+
+// The server's protocol.version line is tracked even when no other
+// deserializer is active.
+void protocol_version_line_is_parsed() {
+  std::wstring commit;
+  weasel::Context ctx;
+  weasel::Status status;
+  weasel::ResponseParser parser(&commit, &ctx, &status);
+  parser.Feed(L"protocol.version=1");
+  BOOST_TEST_EQ(WEASEL_IPC_PROTOCOL_VERSION, parser.server_protocol_version);
+  BOOST_TEST(parser.protocol_version_state ==
+             weasel::ProtocolVersionState::Valid);
+}
+
+// Whatever the compiled-in constant is, the parser reports verbatim what the
+// server sent; the comparison against the client constant happens elsewhere.
+void protocol_version_reported_verbatim() {
+  std::wstring commit;
+  weasel::Context ctx;
+  weasel::Status status;
+  weasel::ResponseParser parser(&commit, &ctx, &status);
+  parser.Feed(L"protocol.version=42");
+  BOOST_TEST_EQ(42, parser.server_protocol_version);
+}
+
+// An old server without the handshake leaves the field at -1.
+void absent_protocol_version_is_minus_one() {
+  std::wstring commit;
+  weasel::Context ctx;
+  weasel::Status status;
+  weasel::ResponseParser parser(&commit, &ctx, &status);
+  parser.Feed(L"action=noop");
+  BOOST_TEST_EQ(-1, parser.server_protocol_version);
+  BOOST_TEST(parser.protocol_version_state ==
+             weasel::ProtocolVersionState::Missing);
+}
+
+// A malformed version value is rejected as invalid instead of guessing.
+void malformed_protocol_version_is_invalid() {
+  std::wstring commit;
+  weasel::Context ctx;
+  weasel::Status status;
+  weasel::ResponseParser parser(&commit, &ctx, &status);
+  parser.Feed(L"protocol.version=not-a-number");
+  BOOST_TEST_EQ(-1, parser.server_protocol_version);
+  BOOST_TEST(parser.protocol_version_state ==
+             weasel::ProtocolVersionState::Invalid);
+
+  weasel::ResponseParser parser2(&commit, &ctx, &status);
+  parser2.Feed(L"protocol.version=1garbage");
+  BOOST_TEST_EQ(-1, parser2.server_protocol_version);
+  BOOST_TEST(parser2.protocol_version_state ==
+             weasel::ProtocolVersionState::Invalid);
+}
+
+// Only a plain non-negative decimal is accepted. A negative value must not
+// share the -1 "absent" sentinel, and surrounding whitespace/signs are not
+// part of the version grammar.
+void non_decimal_protocol_version_is_absent() {
+  std::wstring commit;
+  weasel::Context ctx;
+  weasel::Status status;
+
+  weasel::ResponseParser negative(&commit, &ctx, &status);
+  negative.Feed(L"protocol.version=-1");
+  BOOST_TEST_EQ(-1, negative.server_protocol_version);
+
+  weasel::ResponseParser leading_space(&commit, &ctx, &status);
+  leading_space.Feed(L"protocol.version= 1");
+  BOOST_TEST_EQ(-1, leading_space.server_protocol_version);
+
+  weasel::ResponseParser trailing_space(&commit, &ctx, &status);
+  trailing_space.Feed(L"protocol.version=1 ");
+  BOOST_TEST_EQ(-1, trailing_space.server_protocol_version);
+
+  weasel::ResponseParser plus_sign(&commit, &ctx, &status);
+  plus_sign.Feed(L"protocol.version=+1");
+  BOOST_TEST_EQ(-1, plus_sign.server_protocol_version);
+}
+
+// A version outside the int field's range is rejected rather than wrapped.
+void out_of_range_protocol_version_is_absent() {
+  std::wstring commit;
+  weasel::Context ctx;
+  weasel::Status status;
+
+  weasel::ResponseParser at_max(&commit, &ctx, &status);
+  at_max.Feed(L"protocol.version=2147483647");
+  BOOST_TEST_EQ(2147483647, at_max.server_protocol_version);
+
+  weasel::ResponseParser too_large(&commit, &ctx, &status);
+  too_large.Feed(L"protocol.version=2147483648");
+  BOOST_TEST_EQ(-1, too_large.server_protocol_version);
+
+  weasel::ResponseParser huge(&commit, &ctx, &status);
+  huge.Feed(L"protocol.version=99999999999999999999");
+  BOOST_TEST_EQ(-1, huge.server_protocol_version);
+}
+
+// The handshake line flows through the full operator() path and does not
+// disturb parsing of the action lines that follow it.
+void handshake_line_does_not_disturb_action_parsing() {
+  WCHAR resp[] =
+      L"protocol.version=1\n"
+      L"action=commit\n"
+      L"commit=\x4f60\x597d\n"
+      L".\n";
+  DWORD len = wcslen(resp);
+  std::wstring commit;
+  weasel::Context ctx;
+  weasel::Status status;
+  weasel::ResponseParser parser(&commit, &ctx, &status);
+  const bool ok = parser(resp, len);
+  BOOST_TEST(ok);
+  BOOST_TEST_EQ(WEASEL_IPC_PROTOCOL_VERSION, parser.server_protocol_version);
+  BOOST_TEST(commit == L"\x4f60\x597d");
+}
+
+// A response that ends right after a newline, with no "." terminator, makes
+// getline fail inside the loop -- the early-return path in the original code.
+// The version observed so far must still be available, and the parse must
+// still report failure. Diagnostics used to be skipped entirely here.
+void truncated_response_keeps_protocol_version() {
+  WCHAR resp[] =
+      L"protocol.version=1\n"
+      L"action=commit\n"
+      L"commit=abc\n";
+  DWORD len = wcslen(resp);
+  std::wstring commit;
+  weasel::Context ctx;
+  weasel::Status status;
+  weasel::ResponseParser parser(&commit, &ctx, &status);
+
+  const bool ok = parser(resp, len);
+  BOOST_TEST(!ok);
+  BOOST_TEST_EQ(1, parser.server_protocol_version);
+  BOOST_TEST(parser.protocol_version_state ==
+             weasel::ProtocolVersionState::Valid);
+}
+
+// Same early-return path, but the response was cut before the version line:
+// the field stays at -1 so the report can say "truncated before
+// protocol.version" rather than blaming an old server.
+void truncation_before_version_line_is_distinguished() {
+  WCHAR resp[] =
+      L"action=commit\n"
+      L"commit=abc\n";
+  DWORD len = wcslen(resp);
+  std::wstring commit;
+  weasel::Context ctx;
+  weasel::Status status;
+  weasel::ResponseParser parser(&commit, &ctx, &status);
+
+  const bool ok = parser(resp, len);
+  BOOST_TEST(!ok);
+  BOOST_TEST_EQ(-1, parser.server_protocol_version);
+  BOOST_TEST(parser.protocol_version_state ==
+             weasel::ProtocolVersionState::Missing);
+}
+
+// A fresh parser per response must classify each response independently: the
+// missing / invalid states are per-response even though the debug warnings are
+// deduplicated at process scope.
+void repeated_responses_classify_independently() {
+  WCHAR old_server[] =
+      L"action=noop\n"
+      L".\n";
+  WCHAR bad_version[] =
+      L"protocol.version=1garbage\n"
+      L"action=noop\n"
+      L".\n";
+  std::wstring commit;
+  weasel::Context ctx;
+  weasel::Status status;
+
+  weasel::ResponseParser first(&commit, &ctx, &status);
+  BOOST_TEST(first(old_server, wcslen(old_server)));
+  BOOST_TEST(first.protocol_version_state ==
+             weasel::ProtocolVersionState::Missing);
+
+  weasel::ResponseParser second(&commit, &ctx, &status);
+  // Since the version gate moved ahead of the payload phase, a malformed
+  // version value refuses the whole response: the lines after it are never
+  // dispatched (was: parsed anyway and only diagnosed).
+  BOOST_TEST(!second(bad_version, wcslen(bad_version)));
+  BOOST_TEST(second.protocol_version_state ==
+             weasel::ProtocolVersionState::Invalid);
+  BOOST_TEST(commit.empty());
+
+  weasel::ResponseParser third(&commit, &ctx, &status);
+  BOOST_TEST(third(old_server, wcslen(old_server)));
+  BOOST_TEST(third.protocol_version_state ==
+             weasel::ProtocolVersionState::Missing);
+}
+
+// ---- version gating: the payload is refused before any deserialization ----
+
+// A well-formed but unknown version refuses the payload: the business lines
+// after the header are never dispatched, not even the valid ones.
+void unsupported_version_refuses_the_payload() {
+  std::wstring resp =
+      L"protocol.version=42\n"
+      L"action=ctx,status\n"
+      L"ctx.preedit=should-not-apply\n"
+      L"status.composing=1\n"
+      L".\n";
+
+  std::wstring commit;
+  weasel::Context ctx;
+  weasel::Status status;
+  status.composing = false;
+
+  weasel::ResponseParser parser(&commit, &ctx, &status);
+  BOOST_TEST(!parser(&resp[0], (UINT)resp.size()));
+  BOOST_TEST(parser.protocol_version_state ==
+             weasel::ProtocolVersionState::Unsupported);
+  BOOST_TEST_EQ(42, parser.server_protocol_version);
+  // Nothing below the header was deserialized.
+  BOOST_TEST(ctx.preedit.empty());
+  BOOST_TEST(!status.composing);
+  BOOST_TEST(commit.empty());
+}
+
+// The matching version parses normally.
+void matching_version_parses_the_payload() {
+  const std::wstring payload = SerializeCandidateInfo(1, 0, 0, 1);
+  std::wstring resp =
+      L"protocol.version=1\n"
+      L"action=ctx\n"
+      L"ctx.cand=" +
+      payload +
+      L"\n"
+      L".\n";
+
+  std::wstring commit;
+  weasel::Context ctx;
+  weasel::Status status;
+
+  weasel::ResponseParser parser(&commit, &ctx, &status);
+  BOOST_TEST(parser(&resp[0], (UINT)resp.size()));
+  BOOST_TEST(parser.protocol_version_state ==
+             weasel::ProtocolVersionState::Valid);
+  BOOST_TEST_EQ(WEASEL_IPC_PROTOCOL_VERSION, parser.server_protocol_version);
+  BOOST_ASSERT(1 == ctx.cinfo.candies.size());
+}
+
+// A malformed version value refuses the payload as well: nothing after the
+// header is dispatched.
+void malformed_version_refuses_the_payload() {
+  std::wstring resp =
+      L"protocol.version=1x\n"
+      L"action=ctx\n"
+      L"ctx.preedit=should-not-apply\n"
+      L".\n";
+
+  std::wstring commit;
+  weasel::Context ctx;
+  weasel::Status status;
+
+  weasel::ResponseParser parser(&commit, &ctx, &status);
+  BOOST_TEST(!parser(&resp[0], (UINT)resp.size()));
+  BOOST_TEST(parser.protocol_version_state ==
+             weasel::ProtocolVersionState::Invalid);
+  BOOST_TEST(ctx.preedit.empty());
+}
+
+// An empty version value is malformed, not missing.
+void empty_version_value_is_invalid_and_refuses_the_payload() {
+  std::wstring resp =
+      L"protocol.version=\n"
+      L"action=ctx\n"
+      L"ctx.preedit=should-not-apply\n"
+      L".\n";
+
+  std::wstring commit;
+  weasel::Context ctx;
+  weasel::Status status;
+
+  weasel::ResponseParser parser(&commit, &ctx, &status);
+  BOOST_TEST(!parser(&resp[0], (UINT)resp.size()));
+  BOOST_TEST(parser.protocol_version_state ==
+             weasel::ProtocolVersionState::Invalid);
+  BOOST_TEST(ctx.preedit.empty());
+}
+
+// A stream that dies before even one complete line is reported as truncated,
+// not as an old server.
+void truncated_stream_before_header_is_reported() {
+  WCHAR resp[] = L"protocol.version=1";  // no newline: the line never completes
+  std::wstring commit;
+  weasel::Context ctx;
+  weasel::Status status;
+
+  weasel::ResponseParser parser(&commit, &ctx, &status);
+  BOOST_TEST(!parser(resp, (UINT)wcslen(resp)));
+  BOOST_TEST(parser.protocol_version_state ==
+             weasel::ProtocolVersionState::Truncated);
+  BOOST_TEST(ctx.empty());
+}
+
+// The header phase keeps scanning until the first business line, so a version
+// line that arrives after the action header still gates the payload.
+void version_line_after_action_header_still_gates() {
+  std::wstring refused =
+      L"action=ctx\n"
+      L"protocol.version=42\n"
+      L"ctx.preedit=should-not-apply\n"
+      L".\n";
+  std::wstring accepted =
+      L"action=ctx\n"
+      L"protocol.version=1\n"
+      L"ctx.preedit=fine\n"
+      L".\n";
+
+  std::wstring commit;
+  weasel::Context ctx;
+  weasel::Status status;
+
+  weasel::ResponseParser first(&commit, &ctx, &status);
+  BOOST_TEST(!first(&refused[0], (UINT)refused.size()));
+  BOOST_TEST(first.protocol_version_state ==
+             weasel::ProtocolVersionState::Unsupported);
+  BOOST_TEST(ctx.preedit.empty());
+
+  weasel::ResponseParser second(&commit, &ctx, &status);
+  BOOST_TEST(second(&accepted[0], (UINT)accepted.size()));
+  BOOST_TEST(second.protocol_version_state ==
+             weasel::ProtocolVersionState::Valid);
+  BOOST_TEST(ctx.preedit.str == L"fine");
+}
+
 // ---- response-level error propagation ----
 // A deserialization failure must reach the response result. operator() is
 // what DoEditSession sees as `ok`, so every case below asserts the parser's
 // own return value: a swallowed exception must not surface as success.
-
-// Helper: serialize a small CandidateInfo payload the same way the server
-// does (boost text_woarchive).
-static std::wstring SerializeCandidateInfo(int candies_n,
-                                           int highlighted,
-                                           int current_page,
-                                           int total_pages) {
-  weasel::CandidateInfo info;
-  for (int i = 0; i < candies_n; ++i) {
-    weasel::Text cand;
-    cand.str = L"candidate";
-    info.candies.push_back(cand);
-  }
-  info.highlighted = highlighted;
-  info.currentPage = current_page;
-  info.totalPages = total_pages;
-  std::wstringstream ss;
-  {
-    boost::archive::text_woarchive oa(ss);
-    oa << info;
-  }
-  return ss.str();
-}
-
-// Helper: cut a payload two thirds in and trim back to the last space, so the
-// stream ends between tokens (same recipe as
-// truncated_candidate_transaction_commits_nothing).
-static std::wstring TruncatePayload(const std::wstring& payload) {
-  std::wstring cut = payload;
-  cut.resize(cut.size() * 2 / 3);
-  std::wstring::size_type last_space = cut.rfind(L' ');
-  if (last_space != std::wstring::npos && last_space > 0)
-    cut.resize(last_space);
-  return cut;
-}
 
 // Requirement 1: a legal CandidateInfo inside a full response parses and the
 // response reports success.
@@ -500,24 +845,146 @@ void parser_processes_next_valid_response_after_failure() {
   BOOST_TEST_EQ(1, ctx.cinfo.totalPages);
 }
 
+// ---- unified fault reporting ----
+// The reporter must count every fault, rate-limit only the output lines,
+// classify bad_alloc separately, and never throw -- including on null inputs
+// and under concurrent reporting.
+
+void fault_reporter_records_and_never_throws() {
+  const std::uint64_t before =
+      weasel::IpcFaultTotal(weasel::IpcFaultCategory::UnexpectedException);
+  // Null site and null reason must be tolerated.
+  weasel::ReportIpcFault(weasel::IpcFaultCategory::UnexpectedException, nullptr,
+                         nullptr);
+  weasel::ReportIpcFault(weasel::IpcFaultCategory::UnexpectedException,
+                         "fault_reporter_records_and_never_throws",
+                         "synthetic fault");
+  BOOST_TEST(weasel::IpcFaultTotal(
+                 weasel::IpcFaultCategory::UnexpectedException) == before + 2);
+}
+
+void fault_reporter_rate_limits_lines_not_counts() {
+  const std::uint64_t before =
+      weasel::IpcFaultTotal(weasel::IpcFaultCategory::UnexpectedException);
+  for (int i = 0; i < 50; ++i) {
+    weasel::ReportIpcFault(weasel::IpcFaultCategory::UnexpectedException,
+                           "fault_reporter_rate_limits_lines_not_counts",
+                           "burst");
+  }
+  // Every occurrence is counted...
+  BOOST_TEST(weasel::IpcFaultTotal(
+                 weasel::IpcFaultCategory::UnexpectedException) == before + 50);
+  // ...while the debug output is capped by the rate limiter (first
+  // kIpcFaultFirstLogged lines, then one per window). Nothing to assert on
+  // the ODS side here; the counter split is observable in a debugger.
+}
+
+void try_deserialize_reports_to_fault_counters() {
+  const std::uint64_t before =
+      weasel::IpcFaultTotal(weasel::IpcFaultCategory::DeserializeError);
+  weasel::CandidateInfo target;
+  std::wstringstream ss(L"not a serialized CandidateInfo");
+  boost::archive::text_wiarchive ia(ss, boost::archive::no_header);
+  BOOST_TEST(!weasel::TryDeserialize(ia, target));
+  BOOST_TEST(weasel::IpcFaultTotal(
+                 weasel::IpcFaultCategory::DeserializeError) == before + 1);
+}
+
+void handler_exception_reaches_fault_counters() {
+  const std::uint64_t before =
+      weasel::IpcFaultTotal(weasel::IpcFaultCategory::HandlerException);
+  weasel::PipeChannel<DWORD> channel(
+      std::wstring(L"\\\\.\\pipe\\weasel-fault-reporter-unused"));
+  bool result = channel.HandleResponseData(
+      [](LPWSTR, UINT) -> bool { throw std::runtime_error("handler fault"); });
+  BOOST_TEST(!result);
+  BOOST_TEST(weasel::IpcFaultTotal(
+                 weasel::IpcFaultCategory::HandlerException) == before + 1);
+}
+
+void fault_reporter_is_thread_safe() {
+  // Several TSF threads can report at the same time; the totals must come
+  // out exact, not racy.
+  const std::uint64_t before =
+      weasel::IpcFaultTotal(weasel::IpcFaultCategory::ResourceExhaustion);
+  constexpr int kThreads = 4;
+  constexpr int kPerThread = 250;
+  {
+    std::vector<std::thread> threads;
+    for (int t = 0; t < kThreads; ++t) {
+      threads.emplace_back([kPerThread] {
+        for (int i = 0; i < kPerThread; ++i) {
+          weasel::ReportIpcFault(weasel::IpcFaultCategory::ResourceExhaustion,
+                                 "fault_reporter_is_thread_safe", "burst");
+        }
+      });
+    }
+    for (auto& th : threads)
+      th.join();
+  }
+  BOOST_TEST(
+      weasel::IpcFaultTotal(weasel::IpcFaultCategory::ResourceExhaustion) ==
+      before + kThreads * kPerThread);
+}
+
 int _tmain(int argc, _TCHAR* argv[]) {
-  test_1();
-  test_2();
-  test_3();
-  test_4();
-  try_deserialize_reports_failure_without_transaction();
-  malformed_ctx_cand_keeps_previous_cinfo();
-  malformed_style_keeps_previous_values();
-  transactional_store_publishes_valid_archive();
-  pipe_channel_swallows_handler_exception();
-  truncated_candidate_transaction_commits_nothing();
-  full_response_with_valid_candidate_reports_success();
-  truncated_candidate_fails_the_whole_response();
-  garbage_candidate_fails_the_whole_response();
-  full_response_with_valid_style_reports_success();
-  truncated_style_fails_the_whole_response_and_keeps_previous_style();
-  failed_line_stops_processing_and_keeps_valid_prefix();
-  parser_processes_next_valid_response_after_failure();
+  // Selector for validating the handshake subset alone, independent of the
+  // other response-parser cases:  TestResponseParser.exe /handshake
+  const bool handshake_only = (argc > 1 && !wcscmp(argv[1], L"/handshake"));
+
+  if (handshake_only) {
+    protocol_version_line_is_parsed();
+    protocol_version_reported_verbatim();
+    absent_protocol_version_is_minus_one();
+    malformed_protocol_version_is_invalid();
+    non_decimal_protocol_version_is_absent();
+    out_of_range_protocol_version_is_absent();
+    handshake_line_does_not_disturb_action_parsing();
+    truncated_response_keeps_protocol_version();
+    truncation_before_version_line_is_distinguished();
+    repeated_responses_classify_independently();
+    unsupported_version_refuses_the_payload();
+    matching_version_parses_the_payload();
+    malformed_version_refuses_the_payload();
+    empty_version_value_is_invalid_and_refuses_the_payload();
+    truncated_stream_before_header_is_reported();
+    version_line_after_action_header_still_gates();
+  } else {
+    test_1();
+    test_2();
+    test_3();
+    test_4();
+    protocol_version_line_is_parsed();
+    protocol_version_reported_verbatim();
+    absent_protocol_version_is_minus_one();
+    malformed_protocol_version_is_invalid();
+    non_decimal_protocol_version_is_absent();
+    out_of_range_protocol_version_is_absent();
+    handshake_line_does_not_disturb_action_parsing();
+    truncated_response_keeps_protocol_version();
+    truncation_before_version_line_is_distinguished();
+    repeated_responses_classify_independently();
+    unsupported_version_refuses_the_payload();
+    matching_version_parses_the_payload();
+    malformed_version_refuses_the_payload();
+    empty_version_value_is_invalid_and_refuses_the_payload();
+    truncated_stream_before_header_is_reported();
+    version_line_after_action_header_still_gates();
+    try_deserialize_reports_failure_without_transaction();
+    malformed_ctx_cand_keeps_previous_cinfo();
+    malformed_style_keeps_previous_values();
+    transactional_store_publishes_valid_archive();
+    pipe_channel_swallows_handler_exception();
+    pipe_channel_handler_recovers_after_exception();
+    truncated_candidate_transaction_commits_nothing();
+    full_response_with_valid_candidate_reports_success();
+    truncated_candidate_fails_the_whole_response();
+    garbage_candidate_fails_the_whole_response();
+    full_response_with_valid_style_reports_success();
+    truncated_style_fails_the_whole_response_and_keeps_previous_style();
+    failed_line_stops_processing_and_keeps_valid_prefix();
+    parser_processes_next_valid_response_after_failure();
+  }
 
   system("pause");
   return boost::report_errors();

@@ -1,6 +1,8 @@
 ﻿#include "stdafx.h"
 #include "WeaselClientImpl.h"
 #include <StringAlgorithm.hpp>
+#include <IpcFaultReporter.h>
+#include <cstdio>
 
 using namespace weasel;
 
@@ -196,7 +198,14 @@ LRESULT ClientImpl::_SendMessage(WEASEL_IPC_COMMAND Msg,
   try {
     PipeMessage req{Msg, wParam, lParam};
     return channel.Transact(req);
-  } catch (DWORD /* ex */) {
+  } catch (DWORD ex) {
+    // Pipe failures used to disappear silently here. Report them so a dead
+    // or stuck server is visible in the diagnostics instead of looking like
+    // a plain "not eaten" keystroke.
+    char what[48];
+    _snprintf_s(what, _TRUNCATE, "pipe error code=%lu", (unsigned long)ex);
+    ReportIpcFault(IpcFaultCategory::PipeError, "ClientImpl::_SendMessage",
+                   what);
     return 0;
   }
 }

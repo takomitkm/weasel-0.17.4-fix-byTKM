@@ -2,6 +2,8 @@
 #include <string>
 #include <memory>
 #include <windows.h>
+#include <exception>
+#include <IpcFaultReporter.h>
 #include <boost/interprocess/streams/bufferstream.hpp>
 #include <boost/thread.hpp>
 #include <boost/thread/tss.hpp>
@@ -148,8 +150,18 @@ class PipeChannel : public PipeChannelBase {
     try {
       return handler((LPWSTR)_GetContext()->buffer.get(),
                      (UINT)(buff_size * sizeof(char) / sizeof(wchar_t)));
+    } catch (const std::bad_alloc&) {
+      ReportIpcFault(IpcFaultCategory::ResourceExhaustion,
+                     "PipeChannel::HandleResponseData", "std::bad_alloc");
+      return false;
+    } catch (const std::exception& e) {
+      ReportIpcFault(IpcFaultCategory::HandlerException,
+                     "PipeChannel::HandleResponseData", e.what());
+      return false;
     } catch (...) {
-      OutputDebugStringW(L"weasel: IPC HandleResponseData handler threw\n");
+      ReportIpcFault(IpcFaultCategory::UnexpectedException,
+                     "PipeChannel::HandleResponseData",
+                     "non-standard exception");
       return false;
     }
   }

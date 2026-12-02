@@ -84,11 +84,19 @@ bool ContextUpdater::_StoreCand(Deserializer::KeyType k,
     if (!TryDeserialize(ia, temp))
       return false;
     cinfo = temp;
-  } catch (...) {
+  } catch (const std::bad_alloc&) {
     // Stream/archive construction threw: leave cinfo untouched instead of
     // letting the exception escape into the TSF callback.
-    OutputDebugStringW(
-        L"weasel: IPC ContextUpdater::_StoreCand construction failed\n");
+    ReportIpcFault(IpcFaultCategory::ResourceExhaustion,
+                   "ContextUpdater::_StoreCand", "std::bad_alloc");
+    return false;
+  } catch (const std::exception& e) {
+    ReportIpcFault(IpcFaultCategory::DeserializeError,
+                   "ContextUpdater::_StoreCand", e.what());
+    return false;
+  } catch (...) {
+    ReportIpcFault(IpcFaultCategory::UnexpectedException,
+                   "ContextUpdater::_StoreCand", "non-standard exception");
     return false;
   }
 

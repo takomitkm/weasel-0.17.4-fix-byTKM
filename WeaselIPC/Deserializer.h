@@ -1,5 +1,7 @@
 #pragma once
 #include <ResponseParser.h>
+#include <IpcFaultReporter.h>
+#include <exception>
 #include <functional>
 
 namespace weasel {
@@ -16,11 +18,23 @@ bool TryDeserialize(boost::archive::text_wiarchive& ia, T& t) {
   try {
     ia >> t;
     return true;
+  } catch (const std::bad_alloc&) {
+    // Out of memory is a resource problem, not a malformed payload: it gets
+    // its own category so it is not misread as a deserialize error.
+    ReportIpcFault(IpcFaultCategory::ResourceExhaustion, "TryDeserialize",
+                   "std::bad_alloc");
+    return false;
+  } catch (const boost::archive::archive_exception& e) {
+    ReportIpcFault(IpcFaultCategory::DeserializeError, "TryDeserialize",
+                   e.what());
+    return false;
+  } catch (const std::exception& e) {
+    ReportIpcFault(IpcFaultCategory::DeserializeError, "TryDeserialize",
+                   e.what());
+    return false;
   } catch (...) {
-    // Non-modal and non-throwing: a debugger (or log capture) can count
-    // these failures without blocking the host UI thread the way the
-    // MessageBoxA in issue #1949 did. One line per bad IPC payload.
-    OutputDebugStringW(L"weasel: IPC TryDeserialize failed\n");
+    ReportIpcFault(IpcFaultCategory::UnexpectedException, "TryDeserialize",
+                   "non-standard exception");
     return false;
   }
 }
