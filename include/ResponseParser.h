@@ -28,7 +28,10 @@ struct ResponseParser {
   bool operator()(LPWSTR buffer, UINT length);
 
   // 處理一行回應文本
-  void Feed(const std::wstring& line);
+  // Returns false when the line could not be applied (e.g. a malformed
+  // serialized payload). operator() treats that as a failure of the whole
+  // response and stops dispatching the lines that follow.
+  bool Feed(const std::wstring& line);
 };
 
 }  // namespace weasel
