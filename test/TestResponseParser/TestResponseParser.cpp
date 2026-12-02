@@ -264,6 +264,35 @@ void pipe_channel_handler_recovers_after_exception() {
       channel.HandleResponseData([](LPWSTR, UINT) -> bool { return true; }));
 }
 
+// Send failures must be reported, not swallowed. No pipe server exists for
+// this name, so every step on the real system fails deterministically:
+// _TryConnect throws (CreateFile -> ERROR_FILE_NOT_FOUND), _Ensure reports
+// "connect failed" and returns false, Transact proceeds anyway, _Send's write
+// fails, and the reconnect retry also fails, reporting
+// "write failed again after reconnect" (added by 1016a80) before rethrowing.
+// Counters per send: 2 connect failures (initial + reconnect) + 1 retry
+// failure = 3. The caller in production (_SendMessage) catches the rethrown
+// DWORD, which the catch block below simulates. Floor 3 keeps this red when
+// the retry report is reverted (2 connect reports alone == 2 < 3) and red
+// when all of 1016a80 is reverted (nothing reported == 0 < 3).
+void pipe_send_failure_is_reported_twice() {
+  const std::uint64_t before =
+      weasel::IpcFaultTotal(weasel::IpcFaultCategory::PipeError);
+  weasel::PipeMessage req{WEASEL_IPC_ECHO, 0, 0};
+  weasel::PipeChannel<weasel::PipeMessage> channel(
+      std::wstring(L"\\\\.\\pipe\\weasel-retry-fail-noserver"));
+  channel << L"action=session\n";
+  channel << L"session.client_app=test\n";
+  try {
+    channel.Transact(req);  // rethrows the pipe error DWORD
+  } catch (...) {
+    // The send is dropped; count it.
+  }
+  const std::uint64_t after =
+      weasel::IpcFaultTotal(weasel::IpcFaultCategory::PipeError);
+  BOOST_TEST(after - before >= 3);
+}
+
 // The transactional commit in _StoreCand is what actually protects the previous
 // state: this body is a real serialized CandidateInfo cut off well past the
 // archive header, so extraction succeeds for the leading members and only fails
@@ -976,6 +1005,7 @@ int _tmain(int argc, _TCHAR* argv[]) {
     transactional_store_publishes_valid_archive();
     pipe_channel_swallows_handler_exception();
     pipe_channel_handler_recovers_after_exception();
+    pipe_send_failure_is_reported_twice();
     truncated_candidate_transaction_commits_nothing();
     full_response_with_valid_candidate_reports_success();
     truncated_candidate_fails_the_whole_response();
