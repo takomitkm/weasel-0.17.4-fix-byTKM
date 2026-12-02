@@ -330,8 +330,12 @@ void CCandidateList::EndUI() {
   if (pThreadMgr) {
     com_ptr<ITfUIElementMgr> emgr;
     auto hr = pThreadMgr->QueryInterface(&emgr);
-    if (SUCCEEDED(hr) && emgr != NULL)
-      emgr->EndUIElement(uiid);
+    if (SUCCEEDED(hr) && emgr != NULL) {
+      HRESULT hrEnd = emgr->EndUIElement(uiid);
+      if (FAILED(hrEnd))
+        DEBUG << "EndUIElement failed: " << HRESULTToString(hrEnd)
+              << " (uiid " << uiid << ")";
+    }
   }
   _uiStarted = false;
   _DisposeUIWindow();
