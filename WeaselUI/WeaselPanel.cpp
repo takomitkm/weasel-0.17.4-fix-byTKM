@@ -236,6 +236,8 @@ void WeaselPanel::MoveTo(RECT rc) {
 }
 
 bool WeaselPanel::_ResizeWindow() {
+  if (!m_layout)
+    return false;
   // SetWindowPos can re-enter Refresh() and replace the owning layout.
   const CSize size = m_layout->GetContentSize();
   const unsigned generation = m_layoutGeneration;
@@ -289,6 +291,14 @@ void WeaselPanel::_CreateLayout() {
       layout =
           std::make_unique<HorizontalLayout>(m_style, m_ctx, m_status, m_pD2D);
     }
+  }
+  // LayoutType is serialized over IPC, so a value written by a mismatched
+  // peer version can match none of the branches above and leave `layout`
+  // null. Callers (Refresh, _ResizeWindow) dereference m_layout without
+  // checking, so fall back to the default layout instead of handing out a
+  // null pointer.
+  if (!layout) {
+    layout = std::make_unique<VerticalLayout>(m_style, m_ctx, m_status, m_pD2D);
   }
   if (IS_FULLSCREENLAYOUT(m_style)) {
     layout = std::make_unique<FullScreenLayout>(
