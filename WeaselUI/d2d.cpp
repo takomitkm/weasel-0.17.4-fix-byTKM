@@ -358,7 +358,7 @@ bool D2D::OnResize(UINT width, UINT height) {
     // reached from Refresh()->_ResizeWindow() on the IPC pipe thread. Leave the
     // stale swap chain in place; DoPaint() detects the lost device on the
     // message thread and rebuilds it there.
-    return;
+    return false;
   }
   // A graphics failure must not escape the TSF callback as a C++ exception.
   if (FAILED(hr))
