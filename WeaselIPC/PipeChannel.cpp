@@ -32,6 +32,10 @@ bool PipeChannelBase::_Ensure() {
       return !_Invalid(*phandle);
     }
   } catch (...) {
+    // A failed connect must not disappear silently: the caller falls back to
+    // "don't eat the key", which otherwise looks like a plain missed keystroke.
+    ReportIpcFault(IpcFaultCategory::PipeError, "PipeChannel::_Ensure",
+                   "connect failed");
     return false;
   }
 

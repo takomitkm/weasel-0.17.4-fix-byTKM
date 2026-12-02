@@ -196,6 +196,12 @@ class PipeChannel : public PipeChannelBase {
       try {
         _WritePipe(*_GetPipeHandle(), data_sz, pbuff);
       } catch (...) {
+        // The first write failed and the reconnect did not help either.
+        // Report the retry failure itself so a dropped IPC send is
+        // distinguishable from the first failure; the reporter
+        // rate-limits per category.
+        ReportIpcFault(IpcFaultCategory::PipeError, "PipeChannel::_Send",
+                       "write failed again after reconnect");
         // Keep the send-context clean even when the retry fails, otherwise the
         // stale body / has_body survives into the next message.
         ClearBufferStream();
