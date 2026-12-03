@@ -333,8 +333,8 @@ void CCandidateList::EndUI() {
     if (SUCCEEDED(hr) && emgr != NULL) {
       HRESULT hrEnd = emgr->EndUIElement(uiid);
       if (FAILED(hrEnd))
-        DEBUG << "EndUIElement failed: " << HRESULTToString(hrEnd)
-              << " (uiid " << uiid << ")";
+        DEBUG << "EndUIElement failed: " << HRESULTToString(hrEnd) << " (uiid "
+              << uiid << ")";
     }
   }
   _uiStarted = false;
