@@ -1,5 +1,11 @@
 name: CI
 
+# Cancel superseded runs on the same ref so a rapid push sequence does not
+# queue redundant full Windows builds (lint + msbuild + xmake matrix).
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 on:
   push:
     branches:
@@ -159,6 +165,7 @@ jobs:
       - name: Run IPC regression tests
         if: matrix.variant == 'msbuild'
         shell: pwsh
+        timeout-minutes: 10
         run: |
           $ErrorActionPreference = 'Stop'
           $exe = Get-ChildItem -Path . -Recurse -Filter TestResponseParser.exe |
@@ -167,13 +174,25 @@ jobs:
           if (-not $exe) {
             throw 'TestResponseParser.exe not found under msbuild\Debug\x64'
           }
-          Write-Host "Running $($exe.FullName)"
+          # Version fingerprint: the CI ref and the exact test binary hashed,
+          # so a red run can be tied to a specific build (no "which binary?").
+          $hash = (Get-FileHash $exe.FullName -Algorithm SHA256).Hash
+          Write-Host "IPC test ref=$env:git_ref_name sha256=$hash"
           # Feed a keystroke so the test's system("pause") does not block CI.
           $cmdLine = 'echo. | "{0}"' -f $exe.FullName
-          & cmd.exe /c $cmdLine
-          if ($LASTEXITCODE -ne 0) {
-            throw "IPC regression tests failed with exit code $LASTEXITCODE"
+          & cmd.exe /c $cmdLine 2>&1 | Tee-Object -FilePath test-response-parser.log
+          $testExit = $LASTEXITCODE
+          if ($testExit -ne 0) {
+            throw "IPC regression tests failed with exit code $testExit (ref=$env:git_ref_name sha256=$hash)"
           }
+
+      - name: Upload IPC test log on failure
+        if: failure() && matrix.variant == 'msbuild'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ipc-test-log-${{ env.git_ref_name }}
+          if-no-files-found: ignore
+          path: test-response-parser.log
 
       - name: Test language profile helper
         if: matrix.variant == 'msbuild'
