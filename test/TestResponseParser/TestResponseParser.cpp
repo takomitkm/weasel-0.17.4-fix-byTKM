@@ -1,4 +1,4 @@
-﻿// TestResponseParser.cpp : Defines the entry point for the console application.
+// TestResponseParser.cpp : Defines the entry point for the console application.
 //
 
 #include "stdafx.h"
@@ -538,6 +538,80 @@ void repeated_responses_classify_independently() {
              weasel::ProtocolVersionState::Missing);
 }
 
+// ---- duplicate protocol.version regressions ----
+// A protocol version field must appear at most once. The server emits exactly
+// one today; these cases keep a corrupt/mixed server from smuggling a payload
+// past the version gate with a second, friendlier version line.
+static std::wstring DuplicateVersionResponse(const std::wstring& first,
+                                             const std::wstring& second,
+                                             const std::wstring& business) {
+  return L"protocol.version=" + first + L"\n" + L"protocol.version=" + second +
+         L"\n" + business + L".\n";
+}
+
+void duplicate_version_unsupported_then_valid_refuses_payload() {
+  std::wstring commit;
+  weasel::Context ctx;
+  weasel::Status status;
+  std::wstring resp = DuplicateVersionResponse(
+      L"999", L"1", L"action=ctx\nctx.preedit=should-not-apply\n");
+  weasel::ResponseParser parser(&commit, &ctx, &status);
+  BOOST_TEST(!parser(&resp[0], (UINT)resp.size()));
+  BOOST_TEST(parser.protocol_version_state ==
+             weasel::ProtocolVersionState::Duplicate);
+  BOOST_TEST(ctx.preedit.empty());
+}
+
+void duplicate_version_valid_then_unsupported_refuses_payload() {
+  std::wstring commit;
+  weasel::Context ctx;
+  weasel::Status status;
+  std::wstring resp = DuplicateVersionResponse(
+      L"1", L"999", L"action=ctx\nctx.preedit=should-not-apply\n");
+  weasel::ResponseParser parser(&commit, &ctx, &status);
+  BOOST_TEST(!parser(&resp[0], (UINT)resp.size()));
+  BOOST_TEST(parser.protocol_version_state ==
+             weasel::ProtocolVersionState::Duplicate);
+  BOOST_TEST(ctx.preedit.empty());
+}
+
+void duplicate_identical_versions_refuse_payload() {
+  std::wstring commit;
+  weasel::Context ctx;
+  weasel::Status status;
+  std::wstring resp = DuplicateVersionResponse(
+      L"1", L"1", L"action=commit\ncommit=should-not-apply\n");
+  weasel::ResponseParser parser(&commit, &ctx, &status);
+  BOOST_TEST(!parser(&resp[0], (UINT)resp.size()));
+  BOOST_TEST(parser.protocol_version_state ==
+             weasel::ProtocolVersionState::Duplicate);
+  BOOST_TEST(commit.empty());
+}
+
+void duplicate_version_malformed_then_valid_refuses_payload() {
+  std::wstring commit;
+  weasel::Context ctx;
+  weasel::Status status;
+  std::wstring resp = DuplicateVersionResponse(
+      L"1x", L"1", L"action=ctx\nctx.preedit=should-not-apply\n");
+  weasel::ResponseParser parser(&commit, &ctx, &status);
+  BOOST_TEST(!parser(&resp[0], (UINT)resp.size()));
+  BOOST_TEST(parser.protocol_version_state ==
+             weasel::ProtocolVersionState::Duplicate);
+  BOOST_TEST(ctx.preedit.empty());
+}
+
+void feed_rejects_duplicate_protocol_version() {
+  std::wstring commit;
+  weasel::Context ctx;
+  weasel::Status status;
+  weasel::ResponseParser parser(&commit, &ctx, &status);
+  BOOST_TEST(parser.Feed(L"protocol.version=1"));
+  BOOST_TEST(!parser.Feed(L"protocol.version=1"));
+  BOOST_TEST(parser.protocol_version_state ==
+             weasel::ProtocolVersionState::Duplicate);
+}
+
 // ---- version gating: the payload is refused before any deserialization ----
 
 // A well-formed but unknown version refuses the payload: the business lines
@@ -874,6 +948,57 @@ void parser_processes_next_valid_response_after_failure() {
   BOOST_TEST_EQ(1, ctx.cinfo.totalPages);
 }
 
+// ---- receive framing regressions ----
+// The parser must observe only bytes belonging to the current response. The
+// receive length is now carried explicitly in the channel context; with zero
+// bytes the handler cannot see stale body data left by a previous message.
+void channel_receive_length_limits_handler_window() {
+  weasel::PipeChannel<DWORD> channel(
+      std::wstring(L"\\\\.\\pipe\\weasel-recv-length-unused"));
+  static const std::wstring first(L"action=commit\ncommit=stale\n.\n");
+  channel.SetReceiveSizeForTest(first.size() * sizeof(wchar_t));
+  // Stateless lambdas stay convertible to the `if (!handler)` check in
+  // HandleResponseData under MSVC.
+  BOOST_TEST(channel.HandleResponseData([](LPWSTR buffer, UINT length) {
+    BOOST_TEST_EQ(
+        (UINT)(sizeof(L"action=commit\ncommit=stale\n.\n") / sizeof(wchar_t) -
+               1),
+        length);
+    BOOST_TEST(buffer != nullptr);
+    return true;
+  }));
+
+  channel.SetReceiveSizeForTest(0);
+  BOOST_TEST(channel.HandleResponseData([](LPWSTR, UINT length) {
+    BOOST_TEST_EQ(0U, length);
+    return true;
+  }));
+}
+
+// Oversized outbound bodies must be rejected before any bytes are written.
+// No server is listening at this pipe name, so a successful write/reconnect
+// cannot be hidden by a real endpoint.
+void oversized_send_is_rejected_and_reported() {
+  const std::uint64_t before =
+      weasel::IpcFaultTotal(weasel::IpcFaultCategory::ProtocolError);
+  weasel::PipeChannel<weasel::PipeMessage> channel(
+      std::wstring(L"\\\\.\\pipe\\weasel-oversize-send-noserver"));
+  const std::wstring too_large(40000, L'x');  // > 64 KiB / 2 bytes
+  channel << too_large << L"\n";
+  weasel::PipeMessage req{WEASEL_IPC_ECHO, 0, 0};
+  bool threw = false;
+  try {
+    channel.Transact(req);
+  } catch (const DWORD&) {
+    threw = true;
+  } catch (...) {
+    threw = true;
+  }
+  BOOST_TEST(threw);
+  BOOST_TEST(weasel::IpcFaultTotal(weasel::IpcFaultCategory::ProtocolError) >=
+             before + 1);
+}
+
 // ---- unified fault reporting ----
 // The reporter must count every fault, rate-limit only the output lines,
 // classify bad_alloc separately, and never throw -- including on null inputs
@@ -978,6 +1103,11 @@ int _tmain(int argc, _TCHAR* argv[]) {
     empty_version_value_is_invalid_and_refuses_the_payload();
     truncated_stream_before_header_is_reported();
     version_line_after_action_header_still_gates();
+    duplicate_version_unsupported_then_valid_refuses_payload();
+    duplicate_version_valid_then_unsupported_refuses_payload();
+    duplicate_identical_versions_refuse_payload();
+    duplicate_version_malformed_then_valid_refuses_payload();
+    feed_rejects_duplicate_protocol_version();
   } else {
     test_1();
     test_2();
@@ -999,6 +1129,11 @@ int _tmain(int argc, _TCHAR* argv[]) {
     empty_version_value_is_invalid_and_refuses_the_payload();
     truncated_stream_before_header_is_reported();
     version_line_after_action_header_still_gates();
+    duplicate_version_unsupported_then_valid_refuses_payload();
+    duplicate_version_valid_then_unsupported_refuses_payload();
+    duplicate_identical_versions_refuse_payload();
+    duplicate_version_malformed_then_valid_refuses_payload();
+    feed_rejects_duplicate_protocol_version();
     try_deserialize_reports_failure_without_transaction();
     malformed_ctx_cand_keeps_previous_cinfo();
     malformed_style_keeps_previous_values();
@@ -1014,6 +1149,13 @@ int _tmain(int argc, _TCHAR* argv[]) {
     truncated_style_fails_the_whole_response_and_keeps_previous_style();
     failed_line_stops_processing_and_keeps_valid_prefix();
     parser_processes_next_valid_response_after_failure();
+    channel_receive_length_limits_handler_window();
+    oversized_send_is_rejected_and_reported();
+    fault_reporter_records_and_never_throws();
+    fault_reporter_rate_limits_lines_not_counts();
+    try_deserialize_reports_to_fault_counters();
+    handler_exception_reaches_fault_counters();
+    fault_reporter_is_thread_safe();
   }
 
   system("pause");

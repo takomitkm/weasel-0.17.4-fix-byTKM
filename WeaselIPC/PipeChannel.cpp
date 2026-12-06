@@ -82,8 +82,14 @@ HANDLE PipeChannelBase::_TryConnect() {
 }
 
 size_t PipeChannelBase::_WritePipe(HANDLE pipe, size_t s, char* b) {
-  DWORD lwritten;
-  if (!::WriteFile(pipe, b, s, &lwritten, NULL) || lwritten <= 0) {
+  DWORD lwritten = 0;
+  if (!::WriteFile(pipe, b, (DWORD)s, &lwritten, NULL)) {
+    _ThrowLastError;
+  }
+  if (lwritten != s) {
+    // A short write is not a complete logical message. Do not paper over it
+    // with a successful return (Mozc and MSIME both reject short frames).
+    ::SetLastError(ERROR_WRITE_FAULT);
     _ThrowLastError;
   }
   ::FlushFileBuffers(pipe);
@@ -99,19 +105,39 @@ void PipeChannelBase::_FinalizePipe(HANDLE& p) {
 }
 
 void PipeChannelBase::_Receive(HANDLE pipe, LPVOID msg, size_t rec_len) {
-  DWORD lread;
-  BOOL success = ::ReadFile(pipe, msg, rec_len, &lread, NULL);
+  DWORD lread = 0;
+  auto ctx = _GetContext();
+  // The body buffer is reused across messages on this thread. Clear it before
+  // every receive so a short/header-only response can never expose bytes from
+  // an earlier, longer response.
+  memset(ctx->buffer.get(), 0, buff_size);
+  ctx->received_bytes = 0;
+
+  BOOL success = ::ReadFile(pipe, msg, (DWORD)rec_len, &lread, NULL);
   if (!success) {
     _ThrowIfNot(ERROR_MORE_DATA);
 
-    auto ctx = _GetContext();
-    memset(ctx->buffer.get(), 0, buff_size);
-    success = ::ReadFile(pipe, ctx->buffer.get(), buff_size, &lread, NULL);
+    // The first read consumed part of the logical message into msg (which may
+    // be only the 4-byte result). Read the remainder into the body buffer.
+    success = ::ReadFile(pipe, ctx->buffer.get(), (DWORD)(buff_size - rec_len),
+                         &lread, NULL);
     if (!success) {
+      // A message larger than the channel buffer is a framing failure, not a
+      // partial response to hand to the parser.
+      ReportIpcFault(IpcFaultCategory::ProtocolError, "PipeChannel::_Receive",
+                     "response body exceeded the pipe buffer");
       _ThrowLastError;
     }
+    ctx->received_bytes = lread;
+  } else if (lread != rec_len) {
+    // A successful read that did not fill the header cannot yield a valid
+    // DWORD result; do not interpret uninitialized/partial bytes.
+    ReportIpcFault(IpcFaultCategory::ProtocolError, "PipeChannel::_Receive",
+                   "partial response header");
+    ::SetLastError(ERROR_INVALID_DATA);
+    _ThrowLastError;
   }
-  _GetContext()->has_body = false;
+  ctx->has_body = false;
 }
 
 HANDLE PipeChannelBase::_ConnectServerPipe(std::wstring& pn) {

@@ -18,9 +18,13 @@ class PipeChannelBase {
     std::unique_ptr<char[]> buffer;
     std::unique_ptr<Stream> write_stream;
     bool has_body;
+    // Bytes of the current response body actually read from the pipe.
+    size_t received_bytes;
 
     ChannelContext(size_t bs)
-        : buffer(std::make_unique<char[]>(bs)), has_body(false) {}
+        : buffer(std::make_unique<char[]>(bs)),
+          has_body(false),
+          received_bytes(0) {}
   };
 
   PipeChannelBase(std::wstring&& pn_cmd, size_t bs, SECURITY_ATTRIBUTES* s);
@@ -134,9 +138,12 @@ class PipeChannel : public PipeChannelBase {
     }
   }
 
+  void SetReceiveSizeForTest(size_t n) { _GetContext()->received_bytes = n; }
+
   char* SendBuffer() const { return _GetContext()->buffer.get() + _MsgSize; }
 
   char* ReceiveBuffer() const { return _GetContext()->buffer.get() + _ResSize; }
+  size_t ReceiveBufferSize() const { return buff_size - _ResSize; }
 
   template <typename _TyHandler>
   bool HandleResponseData(_TyHandler const& handler) {
@@ -147,9 +154,16 @@ class PipeChannel : public PipeChannelBase {
     // The handler (ResponseParser) parses IPC payloads and may throw, e.g. on a
     // version/ABI mismatch between WeaselServer.exe and weasel.dll. Never let
     // that escape the caller (the host UI thread) -> 0xc000041d.
+    // The handler must see only bytes belonging to the current message. The
+    // response DWORD lives in the channel buffer prefix; received_bytes is
+    // the number of body bytes read after it. Stale bytes from a previous
+    // longer response are never exposed.
     try {
-      return handler((LPWSTR)_GetContext()->buffer.get(),
-                     (UINT)(buff_size * sizeof(char) / sizeof(wchar_t)));
+      const auto ctx = _GetContext();
+      const size_t capped_bytes =
+          ctx->received_bytes > buff_size ? buff_size : ctx->received_bytes;
+      const UINT length_chars = (UINT)(capped_bytes / sizeof(wchar_t));
+      return handler((LPWSTR)ctx->buffer.get(), length_chars);
     } catch (const std::bad_alloc&) {
       ReportIpcFault(IpcFaultCategory::ResourceExhaustion,
                      "PipeChannel::HandleResponseData", "std::bad_alloc");
@@ -176,13 +190,24 @@ class PipeChannel : public PipeChannelBase {
     size_t body_bytes = 0;
     if (ctx->has_body && ctx->write_stream) {
       std::streampos pos = ctx->write_stream->tellp();
-      if (pos != std::streampos(-1)) {
-        body_bytes = static_cast<size_t>(pos) * sizeof(wchar_t);
+      if (pos == std::streampos(-1)) {
+        // Boost's fixed-size buffer stream enters fail() when an insertion
+        // overflows. tellp() is then -1; treating that as zero used to send a
+        // header-only message. Reject explicitly instead.
+        ReportIpcFault(IpcFaultCategory::ProtocolError, "PipeChannel::_Send",
+                       "response body exceeded the pipe buffer");
+        ClearBufferStream();
+        throw static_cast<DWORD>(ERROR_INSUFFICIENT_BUFFER);
       }
+      body_bytes = static_cast<size_t>(pos) * sizeof(wchar_t);
     }
     size_t data_sz = ctx->has_body ? (_MsgSize + body_bytes) : _MsgSize;
-    if (data_sz > buff_size)
-      data_sz = buff_size;
+    if (data_sz > buff_size) {
+      ReportIpcFault(IpcFaultCategory::ProtocolError, "PipeChannel::_Send",
+                     "message exceeded the pipe buffer");
+      ClearBufferStream();
+      throw static_cast<DWORD>(ERROR_INSUFFICIENT_BUFFER);
+    }
 
     try {
       _WritePipe(pipe, data_sz, pbuff);
