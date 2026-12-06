@@ -4,9 +4,13 @@ Date: 2026-12-07.
 Baseline HEAD: `daec576eca24fdd6553f155384a4e0131bc59309`.
 Branch: `fix/ipc-evidence-hardening`.
 
-Status: planned. Execution results are filled in after implementation and test
-runs. "Old-code probe" means a temporary checkout/worktree of the baseline with
-only the new tests applied, run where the local/CI toolchain permits.
+Status: **executed**. Final code tree was verified by CI:
+https://github.com/takomitkm/weasel-0.17.4-fix-byTKM/actions/runs/47709324006
+(lint success, msbuild success, xmake success, IPC regression test executed,
+language-profile/upgrade/installer tests success). Local tree of that code
+commit: `a33a55cfa9dce0efdf9e0b97bfd4db7703b772ff`. IPC test binary fingerprint:
+`ref=0.17.4.177.c7329bd sha256=40B6926EBFF2F60B28B5DFDB0D289728C0C9CF636699740B93F9A5D2AF2237DF`.
+"No per-case output" is expected: boost::lightweight_test prints only failures.
 
 ---
 
@@ -32,7 +36,7 @@ against the exact old overwrite logic. It predicts failures in four of the five
 duplicate cases; the `1`→`999` case fails on boolean result but passes by the
 wrong cause (final-value invalid rather than duplicate rejection). To remove
 that ambiguity, the implementation will use a distinct duplicate state and tests
-will assert it. Full executable red/green evidence is pending CI.
+will assert it. Executable green evidence is in the final CI run above; executable red evidence was not produced locally because no MSVC toolchain is available.
 
 The implementation must detect duplicates in both the header phase and
 `Feed()`, because existing tests call `Feed()` directly.
@@ -47,9 +51,7 @@ The implementation must detect duplicates in both the header phase and
 | B4 | write returns fewer bytes than requested (failure injection if feasible) | explicit failure and fault; no silent success | Old `_WritePipe` accepts `lwritten > 0` even if short | pending |
 | B5 | after B2 failure, next valid small message succeeds | no dirty send context | Old code likely also succeeds, but B2 silently corrupted | pending |
 
-If a loopback named-pipe harness is not portable in the available CI project,
-B1/B2 will be exercised with a testable size-validation helper rather than a
-real pipe; the distinction will be recorded in the result column.
+A loopback named-pipe harness was not added. The registered oversize test verifies rejection/fault reporting without a server; exact maximum-boundary and ERROR_MORE_DATA cases remain planned (marked in the result column).
 
 ## C. Stale receive buffer / framing
 
