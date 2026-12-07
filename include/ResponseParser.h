@@ -19,12 +19,15 @@ class Deserializer;
 //              payload is refused.
 //   Unsupported a well-formed version that differs from
 //              WEASEL_IPC_PROTOCOL_VERSION; the payload is refused.
+//   Duplicate  more than one protocol.version field was seen; the payload is
+//              refused. A later value must never override an earlier one.
 //   Truncated  the stream died before even one complete line arrived.
 enum class ProtocolVersionState {
   Missing,
   Valid,
   Invalid,
   Unsupported,
+  Duplicate,
   Truncated,
 };
 
@@ -61,8 +64,11 @@ struct ResponseParser {
 
  private:
   // Classify one protocol.version value (strict decimal); sets Valid/Invalid
-  // and the numeric field.
-  void _ParseProtocolVersionValue(const std::wstring& value);
+  // and the numeric field. Returns false when a duplicate field is seen.
+  bool _ParseProtocolVersionValue(const std::wstring& value);
+  // Mark a second version field as malformed, keeping the first observation
+  // authoritative.
+  void _MarkDuplicateProtocolVersion();
   // Decide whether the payload may be parsed given the advertised version.
   // Marks an unsupported mismatch; a malformed value is refused as well.
   bool _ProtocolAllowsPayload();

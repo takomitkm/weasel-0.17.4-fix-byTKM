@@ -52,7 +52,14 @@ bool ResponseParser::operator()(LPWSTR buffer, UINT length) {
     const std::wstring root =
         (sep_pos == std::wstring::npos) ? line : line.substr(0, sep_pos);
     if (root == L"protocol.version") {
-      _ParseProtocolVersionValue(line.substr(sep_pos + 1));
+      // Need an equality sign with a value part; a bare "protocol.version"
+      // is malformed rather than absent. The first field is classified as
+      // usual; any further one fails the response before payload dispatch.
+      if (sep_pos == std::wstring::npos ||
+          !_ParseProtocolVersionValue(line.substr(sep_pos + 1))) {
+        _ReportProtocolVersion(false);
+        return false;
+      }
       continue;
     }
     if (starts_with(line, L"protocol."))
@@ -125,7 +132,18 @@ bool ResponseParser::operator()(LPWSTR buffer, UINT length) {
   return parsed_ok;
 }
 
-void ResponseParser::_ParseProtocolVersionValue(const std::wstring& value) {
+void ResponseParser::_MarkDuplicateProtocolVersion() {
+  // Keep the first observation authoritative: never overwrite it with a
+  // later value. -1 does not claim a version was understood.
+  protocol_version_state = ProtocolVersionState::Duplicate;
+  server_protocol_version = -1;
+}
+
+bool ResponseParser::_ParseProtocolVersionValue(const std::wstring& value) {
+  if (protocol_version_state != ProtocolVersionState::Missing) {
+    _MarkDuplicateProtocolVersion();
+    return false;
+  }
   // Only a plain, non-negative decimal integer is a valid version. wcstol
   // alone would accept leading whitespace and a sign, letting "-1" collide
   // with the "absent" sentinel used by the diagnostics below.
@@ -153,6 +171,7 @@ void ResponseParser::_ParseProtocolVersionValue(const std::wstring& value) {
     protocol_version_state = ProtocolVersionState::Invalid;
     server_protocol_version = -1;
   }
+  return true;
 }
 
 bool ResponseParser::_ProtocolAllowsPayload() {
@@ -165,7 +184,8 @@ bool ResponseParser::_ProtocolAllowsPayload() {
     protocol_version_state = ProtocolVersionState::Unsupported;
     return false;
   }
-  if (protocol_version_state == ProtocolVersionState::Invalid)
+  if (protocol_version_state == ProtocolVersionState::Invalid ||
+      protocol_version_state == ProtocolVersionState::Duplicate)
     return false;
   return true;
 }
@@ -206,6 +226,12 @@ void ResponseParser::_ReportProtocolVersion(bool parsed_ok) {
     ReportIpcFault(IpcFaultCategory::ProtocolVersionMismatch, "ResponseParser",
                    "invalid protocol.version value; payload refused",
                    server_protocol_version);
+  } else if (protocol_version_state == ProtocolVersionState::Duplicate) {
+    // More than one version field is malformed by definition. The first value
+    // is kept authoritative; it is deliberately not reported as the winner.
+    ReportIpcFault(IpcFaultCategory::ProtocolVersionMismatch, "ResponseParser",
+                   "duplicate protocol.version field; payload refused",
+                   server_protocol_version);
   } else if (protocol_version_state == ProtocolVersionState::Unsupported) {
     // Well-formed but not a dialect this client can validate: the payload was
     // refused before any deserialization.
@@ -238,6 +264,9 @@ void ResponseParser::_ReportProtocolVersion(bool parsed_ok) {
       case ProtocolVersionState::Unsupported:
         version_desc = "unsupported";
         break;
+      case ProtocolVersionState::Duplicate:
+        version_desc = "duplicate";
+        break;
       case ProtocolVersionState::Truncated:
         version_desc = "truncated";
         break;
@@ -260,35 +289,18 @@ bool ResponseParser::Feed(const std::wstring& line) {
 
   // The protocol handshake line is handled inline: it must be tracked for
   // every response, even when no other deserializer is active yet.
-  const std::wstring kVersionKey = L"protocol.version=";
+  const std::wstring kVersionKey = L"protocol.version";
   if (starts_with(line, kVersionKey)) {
-    const std::wstring value = line.substr(kVersionKey.length());
-    // Only a plain, non-negative decimal integer is a valid version. wcstol
-    // alone would accept leading whitespace and a sign, letting "-1" collide
-    // with the "absent" sentinel used by the diagnostics below.
-    bool valid = !value.empty();
-    for (wchar_t ch : value) {
-      if (ch < L'0' || ch > L'9') {
-        valid = false;
-        break;
-      }
-    }
-    long parsed = 0;
-    if (valid) {
-      errno = 0;
-      wchar_t* end = nullptr;
-      parsed = wcstol(value.c_str(), &end, 10);
-      // ERANGE catches values beyond long; the INT_MAX cap also covers
-      // platforms where long is wider than the int field.
-      valid = errno != ERANGE && end != value.c_str() && *end == L'\0' &&
-              parsed <= INT_MAX;
-    }
-    if (valid) {
-      protocol_version_state = ProtocolVersionState::Valid;
-      server_protocol_version = static_cast<int>(parsed);
-    } else {
-      protocol_version_state = ProtocolVersionState::Invalid;
-      server_protocol_version = -1;
+    const std::wstring suffix = line.substr(kVersionKey.length());
+    if (!suffix.empty() && suffix[0] != L'=')
+      return true;  // e.g. protocol.version.extra: a distinct, ignored key
+    const std::wstring value =
+        suffix.empty() ? std::wstring() : suffix.substr(1);
+    // Treat a second occurrence as malformed without ever applying its
+    // value. The first version stays authoritative.
+    if (!_ParseProtocolVersionValue(value)) {
+      _ReportProtocolVersion(false);
+      return false;
     }
     // The handshake line always "applies"; whether the advertised version is
     // acceptable is decided by the caller through protocol_version_state.
