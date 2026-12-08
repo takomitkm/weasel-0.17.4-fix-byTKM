@@ -88,19 +88,16 @@ jobs:
             throw "Release tag '$tag' already exists; pick another tag_name"
           }
 
-          $names = @(gh api "repos/$repo/actions/runs/$runId/artifacts" `
-            --jq '[.artifacts[] | select(.name | startswith("weasel-artifact")) | .name]' |
-            ConvertFrom-Json)
-          if ($names.Count -eq 0) {
+          # ConvertFrom-Jon unwraps single-element JSON arrays into scalars,
+          # so iterate the artifact objects directly instead of a name list.
+          $all = @(gh api "repos/$repo/actions/runs/$runId/artifacts" |
+            ConvertFrom-Json | Where-Object { $_.name -like 'weasel-artifact*' })
+          if ($all.Count -eq 0) {
             throw "No weasel-artifact artifacts found for run $runId"
           }
-          $all = gh api "repos/$repo/actions/runs/$runId/artifacts" |
-            ConvertFrom-Json
-          foreach ($n in $names) {
-            $aid = ($all | Where-Object { $_.name -eq $n } | Select-Object -First 1).id
-            if ([string]::IsNullOrWhiteSpace($aid)) {
-              throw "Artifact id not found for '$n'"
-            }
+          foreach ($a in $all) {
+            $n = $a.name
+            $aid = $a.id
             Write-Host "Downloading artifact $n ($aid)"
             New-Item -ItemType Directory -Force -Path artifacts | Out-Null
             gh api "repos/$repo/actions/artifacts/$aid/zip" > "artifacts/$n.zip"
