@@ -1,0 +1,104 @@
+name: Manual Prerelease
+
+# The regular CI workflow only builds and tests on fork pushes: its release
+# steps are gated on github.repository == 'rime/weasel', so a fork never gets
+# a nightly/stable release. This workflow is the manual counterpart for the
+# fork: dispatch it once after a green master build to publish that build's
+# CI artifact (installer + debug_symbols.7z) as a GitHub prerelease.
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag_name:
+        description: 'Tag to publish as prerelease (default matches CI build 0.17.4.179)'
+        required: false
+        default: '0.17.4.179-ipc-fix'
+      run_id:
+        description: 'CI run id whose artifacts to publish; leave empty to use the latest completed CI run on master'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-2022
+    steps:
+      - name: Resolve CI run
+        id: build
+        env:
+          RUN_ID_INPUT: ${{ github.event.inputs.run_id }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $repo = $env:GITHUB_REPOSITORY
+          if ([string]::IsNullOrWhiteSpace($env:RUN_ID_INPUT)) {
+            $env:RUN_ID_INPUT = gh api `
+              "repos/$repo/actions/runs?branch=master&event=push&status=completed&per_page=1" `
+              --jq '.workflow_runs[0].id'
+          }
+          if ([string]::IsNullOrWhiteSpace($env:RUN_ID_INPUT)) {
+            throw "No completed CI run found on master"
+          }
+          $conclusion = gh api "repos/$repo/actions/runs/$($env:RUN_ID_INPUT)" --jq '.conclusion'
+          Write-Host "CI run $($env:RUN_ID_INPUT) conclusion: $conclusion"
+          if ($conclusion -ne 'success') {
+            throw "CI run $($env:RUN_ID_INPUT) concluded '$conclusion', expected success"
+          }
+          $artifacts = gh api "repos/$repo/actions/runs/$($env:RUN_ID_INPUT)/artifacts" `
+            --jq '[.artifacts[] | select(.name | startswith("weasel-artifact")) | {id, name}]'
+          $list = @($artifacts | ConvertFrom-Json)
+          if ($list.Count -eq 0) {
+            throw "CI run $($env:RUN_ID_INPUT) has no weasel-artifact artifacts"
+          }
+          foreach ($a in $list) {
+            Write-Host "artifact: $($a.name) ($($a.id))"
+          }
+          "run_id=$($env:RUN_ID_INPUT)" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+      - name: Create prerelease from artifacts
+        env:
+          TAG_NAME: ${{ github.event.inputs.tag_name }}
+          SHA: ${{ github.sha }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $repo = $env:GITHUB_REPOSITORY
+          $tag = $env:TAG_NAME
+          $runId = '${{ steps.build.outputs.run_id }}'
+
+          if (gh release view $tag --repo $repo) {
+            throw "Release tag '$tag' already exists; pick another tag_name"
+          }
+
+          $names = @(gh api "repos/$repo/actions/runs/$runId/artifacts" `
+            --jq '[.artifacts[] | select(.name | startswith("weasel-artifact")) | .name]' |
+            ConvertFrom-Json)
+          if ($names.Count -eq 0) {
+            throw "No weasel-artifact artifacts found for run $runId"
+          }
+          foreach ($n in $names) {
+            gh run download $runId --name $n --dir artifacts
+          }
+
+          $files = @(Get-ChildItem artifacts -Recurse -File |
+            Where-Object { $_.Name -like 'weasel*.exe' -or $_.Name -like 'debug_symbols.7z' })
+          if ($files.Count -eq 0) {
+            throw "No installer/symbols found in artifacts of run $runId"
+          }
+          $shortSha = $env:SHA.Substring(0, 7)
+          $body = @(
+            "Manual prerelease published from CI run $runId (commit $shortSha).",
+            "",
+            "IPC hardening included: duplicate protocol.version fields are rejected,",
+            "oversized outbound messages fail explicitly instead of being silently",
+            "truncated, and the response parser no longer sees stale body bytes. See",
+            "docs/ipc-comparative-audit.md for the comparative audit and evidence.",
+            "",
+            "Assets: weasel installer + debug_symbols.7z (from CI artifact)."
+          ) -join "`n"
+
+          gh release create $tag --repo $repo --prerelease `
+            --title "Weasel IPC hardening build (prerelease)" --notes $body @files
+          Write-Host "Created prerelease $tag with $($files.Count) asset(s)"
