@@ -94,9 +94,13 @@ jobs:
           if ($names.Count -eq 0) {
             throw "No weasel-artifact artifacts found for run $runId"
           }
+          $all = gh api "repos/$repo/actions/runs/$runId/artifacts" |
+            ConvertFrom-Json
           foreach ($n in $names) {
-            $aid = gh api "repos/$repo/actions/runs/$runId/artifacts" `
-              --jq "[.artifacts[] | select(.name == \"$n\")] | .[0].id"
+            $aid = ($all | Where-Object { $_.name -eq $n } | Select-Object -First 1).id
+            if ([string]::IsNullOrWhiteSpace($aid)) {
+              throw "Artifact id not found for '$n'"
+            }
             Write-Host "Downloading artifact $n ($aid)"
             New-Item -ItemType Directory -Force -Path artifacts | Out-Null
             gh api "repos/$repo/actions/artifacts/$aid/zip" > "artifacts/$n.zip"
