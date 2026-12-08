@@ -88,10 +88,12 @@ jobs:
             throw "Release tag '$tag' already exists; pick another tag_name"
           }
 
-          # ConvertFrom-Jon unwraps single-element JSON arrays into scalars,
-          # so iterate the artifact objects directly instead of a name list.
+          # gh api returns {"total_count": n, "artifacts": [...]}; expand the
+          # artifacts array before filtering (ConvertFrom-Json alone yields the
+          # root object, which has no .name to match on).
           $all = @(gh api "repos/$repo/actions/runs/$runId/artifacts" |
-            ConvertFrom-Json | Where-Object { $_.name -like 'weasel-artifact*' })
+            ConvertFrom-Json | Select-Object -ExpandProperty artifacts |
+            Where-Object { $_.name -like 'weasel-artifact*' })
           if ($all.Count -eq 0) {
             throw "No weasel-artifact artifacts found for run $runId"
           }
