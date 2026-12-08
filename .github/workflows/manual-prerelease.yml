@@ -95,7 +95,12 @@ jobs:
             throw "No weasel-artifact artifacts found for run $runId"
           }
           foreach ($n in $names) {
-            gh run download $runId --name $n --dir artifacts
+            $aid = gh api "repos/$repo/actions/runs/$runId/artifacts" `
+              --jq "[.artifacts[] | select(.name == \"$n\")] | .[0].id"
+            Write-Host "Downloading artifact $n ($aid)"
+            New-Item -ItemType Directory -Force -Path artifacts | Out-Null
+            gh api "repos/$repo/actions/artifacts/$aid/zip" > "artifacts/$n.zip"
+            Expand-Archive -Path "artifacts/$n.zip" -DestinationPath "artifacts/$n" -Force
           }
 
           $files = @(Get-ChildItem artifacts -Recurse -File |
