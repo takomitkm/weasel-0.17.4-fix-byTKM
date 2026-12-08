@@ -35,11 +35,23 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $repo = $env:GITHUB_REPOSITORY
-          if ([string]::IsNullOrWhiteSpace($env:RUN_ID_INPUT)) {
-            $env:RUN_ID_INPUT = gh api `
-              "repos/$repo/actions/runs?branch=master&event=push&status=completed&per_page=1" `
-              --jq '.workflow_runs[0].id'
+          $candidates = gh api `
+            "repos/$repo/actions/runs?branch=master&status=completed&per_page=20" `
+            --jq '.workflow_runs[] | [.id, .name, .conclusion] | @tsv'
+          $chosen = $null
+          foreach ($line in $candidates) {
+            $parts = $line -split "`t"
+            $rid = $parts[0]; $rname = $parts[1]; $rconc = $parts[2]
+            if ($rname -ne 'CI' -or $rconc -ne 'success') { continue }
+            $arts = gh api "repos/$repo/actions/runs/$rid/artifacts" `
+              --jq '[.artifacts[] | select(.name | startswith("weasel-artifact"))] | length'
+            if ($arts -gt 0) { $chosen = $rid; break }
           }
+          if (-not $chosen) {
+            throw "No completed successful CI run with weasel-artifact artifacts found"
+          }
+          $env:RUN_ID_INPUT = $chosen
+          Write-Host "Selected CI run $chosen"
           if ([string]::IsNullOrWhiteSpace($env:RUN_ID_INPUT)) {
             throw "No completed CI run found on master"
           }
