@@ -309,10 +309,14 @@ R16 cancel semantics · R17 repeated calls · R18 **side-effect response-loss
 R20 sustained run/rebind stability.
 
 Same-user cases (R1–R13,R15–R18,R20) run via `tests_poc.exe` launched as User A
-through a scheduled task (needs `SeBatchLogonRight`, granted locally & removed at
-job end — no UAC/firewall/service changes). R14 launches a User A server and a
-User B client as two separate task-run users. R19 asserts
-`IsUserAnAdmin()==false` **and** the process token is not elevated.
+through a one-shot scheduled task (`schtasks /ru <user> /rp <pw>`): the child
+gets that user's real non-elevated token, no UAC/firewall/service changes, no
+`SeTcbPrivilege`. R14 launches a User A server and a User B client as two
+separate task-run users. R19 asserts the process token is **not elevated**
+(`TokenElevation`) and the CI bootstrap separately asserts both test accounts are
+**not members of Administrators**. (`IsUserAnAdmin` is not declared in every
+SDK/`WIN32_LEAN_AND_MEAN` configuration; the token-elevation check is the
+stronger, direct evidence of a non-elevated token.)
 
 ## Scope of the standard-user proof (no overclaiming)
 
