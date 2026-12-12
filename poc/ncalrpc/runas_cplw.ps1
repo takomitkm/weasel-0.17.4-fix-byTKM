@@ -21,6 +21,12 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 
+# pwsh -File passes a parameter value beginning with '-' as a new parameter, so
+# callers pass the child command line via this env var instead of -Arguments.
+if (-not $Arguments -and $env:RUNAS_CHILD_ARGS) {
+    $Arguments = $env:RUNAS_CHILD_ARGS
+}
+
 Add-Type -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
