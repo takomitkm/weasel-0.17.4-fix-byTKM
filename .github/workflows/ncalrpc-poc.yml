@@ -92,36 +92,6 @@ jobs:
             Write-Host "PREP dir=$d sid=$sid user=$u"
           }
 
-      - name: Diagnose ACF async syntax variants (single-shot)
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Continue'
-          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
-          $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
-          Import-Module (Join-Path $vs "Common7\Tools\Microsoft.VisualStudio.DevShell.dll")
-          Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments '-arch=x64 -host_arch=x64' | Out-Null
-          $dir = Join-Path (Get-Location) 'poc/ncalrpc'
-          $forms = @(
-            '[async] BlockingOp();',
-            '[async] BlockingOp(hBinding);',
-            '[async] BlockingOp(mode, waitMs, serverFinished);',
-            '[async, optimize(1)] BlockingOp();',
-            '[async] BlockingOp;',
-            '[async] BlockingOp(void);'
-          )
-          $i = 0
-          foreach ($form in $forms) {
-            $i++
-            $acf = Join-Path $dir ("diag$i.acf")
-            $body = "interface WeaselRpcPoc`n{`n    $form`n}`n"
-            Set-Content -Encoding ascii $acf $body
-            $out = Join-Path $dir ("diag$i")
-            New-Item -ItemType Directory -Force $out | Out-Null
-            midl.exe /nologo /target NT62 /notlb /acf $acf /out $out (Join-Path $dir "WeaselRpcPoc.idl") *> $null
-            if ($LASTEXITCODE -eq 0) { Write-Host "ACF_VARIANT_OK $i : $form" }
-            else { Write-Host "ACF_VARIANT_FAIL $i : $form" }
-          }
-
       - name: Dump generated async prototype (for signature verification)
         shell: pwsh
         run: |
