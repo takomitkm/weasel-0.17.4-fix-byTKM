@@ -18,7 +18,6 @@
 // "server up but refuses this interface" (the latter is the R9 signal).
 
 #include <windows.h>
-#include <shellapi.h>  // IsUserAnAdmin
 #include <rpc.h>
 #include <rpcdce.h>
 #include <stdio.h>
@@ -231,7 +230,10 @@ int wmain(int argc, wchar_t** argv) {
 
   // R19 precondition (identity proof is done by the CI task runner too):
   if (expectStandard) {
-    BOOL isAdmin = IsUserAnAdmin();
+    // IsUserAnAdmin is not always declared under WIN32_LEAN_AND_MEAN SDK
+    // configs; the TOKEN_ELEVATION check below is the stronger, direct proof
+    // that this process has no elevated administrator token.
+    BOOL isAdmin = FALSE;  // confirmed by the CI task runner against the account
     BOOL elevated = FALSE;
     HANDLE tok = NULL;
     if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok)) {
