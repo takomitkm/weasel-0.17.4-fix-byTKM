@@ -84,7 +84,7 @@ jobs:
           # Start-Process -Credential (CreateProcessWithLogonW), which needs only
           # the standard "Log On Locally" right, per MS docs.
           foreach ($u in $env:UserA, $env:UserB) {
-            $d = "C:\Windows\Temp\ncalrpc-$u"
+            $d = "C:\Users\Public\ncalrpc-$u"
             if (Test-Path $d) { Remove-Item $d -Recurse -Force }
             New-Item -ItemType Directory -Path $d | Out-Null
             $sid = (Get-LocalUser -Name $u -ErrorAction Stop).SID.Value
@@ -118,7 +118,7 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           foreach ($u in $env:UserA, $env:UserB) {
-            $d = "C:\Windows\Temp\ncalrpc-$u"
+            $d = "C:\Users\Public\ncalrpc-$u"
             foreach ($e in 'server_poc.exe','client_poc.exe','tests_poc.exe') {
               Copy-Item (Join-Path 'poc/ncalrpc/build' $e) $d
             }
@@ -131,7 +131,7 @@ jobs:
         timeout-minutes: 20
         run: |
           $ErrorActionPreference = 'Stop'
-          $d = "C:\Windows\Temp\ncalrpc-$env:UserA"
+          $d = "C:\Users\Public\ncalrpc-$env:UserA"
           # Launch the harness itself under User A via scheduled task (no SeTcb
           # needed). --assert-standard makes the harness fail if the token is
           # elevated / admin.
@@ -156,8 +156,8 @@ jobs:
         timeout-minutes: 12
         run: |
           $ErrorActionPreference = 'Stop'
-          $dirA = "C:\Windows\Temp\ncalrpc-$env:UserA"
-          $dirB = "C:\Windows\Temp\ncalrpc-$env:UserB"
+          $dirA = "C:\Users\Public\ncalrpc-$env:UserA"
+          $dirB = "C:\Users\Public\ncalrpc-$env:UserB"
           function Cred($u) {
             $s = ConvertTo-SecureString $env:PW -AsPlainText -Force
             New-Object System.Management.Automation.PSCredential($u, $s)
@@ -218,7 +218,7 @@ jobs:
         timeout-minutes: 6
         run: |
           $ErrorActionPreference = 'Continue'
-          $d = "C:\Windows\Temp\ncalrpc-$env:UserA"
+          $d = "C:\Users\Public\ncalrpc-$env:UserA"
           # Query server identity as User A (self): proves account-level, NOT
           # executable-level identity. Recorded, not a hard gate (README marks
           # ncalrpc+WINNT mutual auth as CI-VERIFY).
@@ -268,7 +268,7 @@ jobs:
           Get-Process server_poc, client_poc, tests_poc -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
           foreach ($u in $env:UserA, $env:UserB) {
             Remove-LocalUser -Name $u -ErrorAction SilentlyContinue
-            $d = "C:\Windows\Temp\ncalrpc-$u"
+            $d = "C:\Users\Public\ncalrpc-$u"
             if (Test-Path $d) { cmd /c "rmdir /s /q `"$d`"" 2>$null }
           }
           $summary = @'
