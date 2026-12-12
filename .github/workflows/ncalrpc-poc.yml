@@ -101,7 +101,7 @@ jobs:
           Import-Module (Join-Path $vs "Common7\Tools\Microsoft.VisualStudio.DevShell.dll")
           Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments '-arch=x64 -host_arch=x64' | Out-Null
           New-Item -ItemType Directory -Force poc/ncalrpc/build | Out-Null
-          midl.exe /nologo /target NT62 /notlb /out (Join-Path (Get-Location) 'poc/ncalrpc/build') (Join-Path (Get-Location) 'poc/ncalrpc/WeaselRpcPoc.idl')
+          midl.exe /nologo /target NT62 /notlb /acf (Join-Path (Get-Location) 'poc/ncalrpc/WeaselRpcPoc.acf') /out (Join-Path (Get-Location) 'poc/ncalrpc/build') (Join-Path (Get-Location) 'poc/ncalrpc/WeaselRpcPoc.idl')
           Write-Host "=== generated BlockingOp declarations ==="
           $h = Get-Content poc/ncalrpc/build/WeaselRpcPoc.h
           for ($i=0; $i -lt $h.Count; $i++) { if ($h[$i] -match 'BlockingOp') { for ($j=$i; $j -le ($i+9) -and $j -lt $h.Count; $j++) { Write-Host ('SIG_H ' + $h[$j]) } } }

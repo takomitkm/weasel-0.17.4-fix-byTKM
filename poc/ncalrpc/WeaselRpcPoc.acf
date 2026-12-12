@@ -8,8 +8,6 @@
 // the sync RpcBindingSetOption/RpcMgmtSetComTimeout/RpcCancelThreadEx paths are
 // documented no-ops on ncalrpc.)
 
-import "WeaselRpcPoc.idl";
-
 interface WeaselRpcPoc
 {
     [async] BlockingOp();
