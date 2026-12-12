@@ -37,7 +37,6 @@ foreach ($t in 'midl.exe','cl.exe','link.exe') {
 # --- 1. MIDL: typed stubs (client + server), NDR64 via /target NT62 ---------
 Step "midl-v1" "midl.exe" @(
     "/nologo", "/target", "NT62", "/notlb",
-    "/acf", (Join-Path $here "WeaselRpcPoc.acf"),
     "/out", $OutAbs, (Join-Path $here "WeaselRpcPoc.idl")
 )
 Step "midl-v2" "midl.exe" @(

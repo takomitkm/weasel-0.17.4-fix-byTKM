@@ -92,22 +92,6 @@ jobs:
             Write-Host "PREP dir=$d sid=$sid user=$u"
           }
 
-      - name: Dump generated async prototype (for signature verification)
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Continue'
-          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
-          $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
-          Import-Module (Join-Path $vs "Common7\Tools\Microsoft.VisualStudio.DevShell.dll")
-          Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments '-arch=x64 -host_arch=x64' | Out-Null
-          New-Item -ItemType Directory -Force poc/ncalrpc/build | Out-Null
-          midl.exe /nologo /target NT62 /notlb /acf (Join-Path (Get-Location) 'poc/ncalrpc/WeaselRpcPoc.acf') /out (Join-Path (Get-Location) 'poc/ncalrpc/build') (Join-Path (Get-Location) 'poc/ncalrpc/WeaselRpcPoc.idl')
-          Write-Host "=== generated BlockingOp declarations ==="
-          $h = Get-Content poc/ncalrpc/build/WeaselRpcPoc.h
-          for ($i=0; $i -lt $h.Count; $i++) { if ($h[$i] -match 'BlockingOp') { for ($j=$i; $j -le ($i+9) -and $j -lt $h.Count; $j++) { Write-Host ('SIG_H ' + $h[$j]) } } }
-          $c = Get-Content poc/ncalrpc/build/WeaselRpcPoc_c.c
-          for ($i=0; $i -lt $c.Count; $i++) { if ($c[$i] -match 'Procedure BlockingOp') { for ($j=$i; $j -le ($i+12) -and $j -lt $c.Count; $j++) { Write-Host ('SIG_C ' + $c[$j]) } } }
-
       - name: Build the PoC (midl -> cl -> link) as admin
         shell: pwsh
         run: |

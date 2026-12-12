@@ -27,8 +27,10 @@ RPC_STATUS PocClientOpen(PocClient* c,
 // Free binding + state.
 void PocClientClose(PocClient* c);
 
-// Async BlockingOp with a client watchdog: issue the call, wait up to
-// timeoutMs; if it does not complete, RpcAsyncCancelCall and report the outcome.
+// BlockingOp with a CLIENT-SIDE watchdog: issue the synchronous call on a
+// worker thread, return after timeoutMs. The worker is detached (never
+// TerminateThread) and may still complete server-side; this models "cancel is
+// a request, not a stop" without claiming a true RpcAsyncCancelCall path.
 // finished receives the server's serverFinished value when the call completes.
 // Returns: 0 completed, 1 timed-out-then-cancelled (and server still ran),
 //          2 cancelled-with-abort (server may not have run), <0 RPC error.
