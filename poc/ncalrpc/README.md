@@ -17,11 +17,10 @@ generated stubs and binaries are produced by the build and excluded by
 | File | Role |
 |---|---|
 | `WeaselRpcPoc.idl` | Typed MIDL interface (UUID `9a9e1f37-…`, version 1.0) |
-| `WeaselRpcPoc.acf` | ACF marking `BlockingOp` as `[async]` |
 | `WeaselRpcPocV2.idl` | Same UUID, `version(2.0)` — drives the interface-mismatch test (R9) |
 | `server_poc.cpp` | RPC server: `RpcServerRegisterIfEx` + security callback + per-call identity + managers |
 | `client_poc.cpp` | Minimal standalone client (separate process) |
-| `client_lib.{h,cpp}` | Binding/auth + async timeout-cancel helpers (shared) |
+| `client_lib.{h,cpp}` | Binding/auth + watchdog timeout helper (shared) |
 | `tests_poc.cpp` | Independent-process integration harness (R1–R20 slice) |
 | `poc_common.h` | Shared constants / state layout |
 | `build.ps1` | `midl → cl → link`, echoes every tool + exit code |
@@ -278,7 +277,7 @@ grounds. `build.ps1` compiles with `_WIN32_WINNT=0x0603` to match.
 | Error handling | one thrown `DWORD` + fault category | RPC status / transport / decode / business / server-result separated |
 | Connection failure | `Connected()`/`_InvalidateAfterReceiveFailure` | binding handle + RPC exceptions |
 | Reconnect | `_Reconnect` + retry-once (exactly-once risk!) | wrapper rebind; must define own retry policy |
-| Timeout / cancel | not built-in (UI-thread 2 s connect bound) | **ncalrpc needs async** (sync APIs no-ops); `[async]` + watchdog |
+| Timeout / cancel | not built-in (UI-thread 2 s connect bound) | sync APIs are no-ops on ncalrpc; PoC uses a client-side watchdog (true async path NEEDS MORE TESTING) |
 | Authentication | none at pipe layer (relies on NT pipe ACL) | WINNT/PKT_PRIVACY transport (forced) |
 | Access control | DACL/pipe name (SecurityAttribute SD) | security callback + per-call SID check |
 | Concurrency | per-connection thread + global `g_api_mutex` | runtime thread pool + our mutexes |
