@@ -2,6 +2,9 @@
 # (SeBatchLogonRight) privilege so schtasks /ru can launch them. This is a LOCAL,
 # ephemeral, non-UAC, non-firewall change; the account (and thus the right) is
 # deleted at job end. Uses advapi32 LSA policy APIs.
+#
+# SID is resolved via Get-LocalUser (NOT NTAccount(".\user") -- that constructor
+# treats the whole string as a name and Translate() fails on a local account).
 [CmdletBinding()]
 param(
     [Parameter(Mandatory = $true)][string]$User
@@ -14,9 +17,6 @@ using System.Runtime.InteropServices;
 public static class LsaRights {
     [StructLayout(LayoutKind.Sequential)]
     struct LSA_UNICODE_STRING { public ushort Length; public ushort MaximumLength; public IntPtr Buffer; }
-
-    [DllImport("advapi32.dll", SetLastError = true)]
-    static extern int LsaOpenRegion(IntPtr Name, string Policy, int Access, out IntPtr Handle);
 
     [DllImport("advapi32.dll", SetLastError = true)]
     static extern int LsaOpenPolicy(IntPtr SystemName, ref LSA_UNICODE_STRING ObjectAttributes, int Access, out IntPtr PolicyHandle);
@@ -35,34 +35,33 @@ public static class LsaRights {
         return u;
     }
 
-    public static int AddBatchLogon(IntPtr psid) {
+    public static int AddBatchLogon(byte[] sidBytes) {
         IntPtr hPolicy = IntPtr.Zero;
         var attr = new LSA_UNICODE_STRING();
         // POLICY_CREATE_ACCOUNT (0x00000010)
         int rc = LsaOpenPolicy(IntPtr.Zero, ref attr, 0x00000010, out hPolicy);
         if (rc != 0) return rc;
-        var rights = new LSA_UNICODE_STRING[] { ToUS("SeBatchLogonRight") };
-        rc = LsaAddAccountRights(hPolicy, psid, rights, 1);
-        LsaClose(hPolicy);
+        IntPtr pSid = Marshal.AllocHGlobal(sidBytes.Length);
+        try {
+            Marshal.Copy(sidBytes, 0, pSid, sidBytes.Length);
+            var rights = new LSA_UNICODE_STRING[] { ToUS("SeBatchLogonRight") };
+            rc = LsaAddAccountRights(hPolicy, pSid, rights, 1);
+        } finally {
+            Marshal.FreeHGlobal(pSid);
+            LsaClose(hPolicy);
+        }
         return rc;
     }
 }
 '@
 
-$acct = New-Object System.Security.Principal.NTAccount(".\$User")
-$sid = $acct.Translate([System.Security.Principal.SecurityIdentifier])
-$psid = [IntPtr]::Zero
-try {
-    $byteSid = $sid.GetBinaryForm()
-    $psid = [Runtime.InteropServices.Marshal]::AllocHGlobal($byteSid.Length)
-    [Runtime.InteropServices.Marshal]::Copy($byteSid, 0, $psid, $byteSid.Length)
-    $rc = [LsaRights]::AddBatchLogon($psid)
-    # LSA returns an NTSTATUS; low word is a Win32 code. 0 = success.
-    if ($rc -eq 0) {
-        Write-Host "BATCHLOGON_GRANTED user=$User"
-    } else {
-        Write-Host "BATCHLOGON_WARN user=$User ntstatus=0x$($rc.ToString('X8'))"
-    }
-} finally {
-    if ($psid -ne [IntPtr]::Zero) { [Runtime.InteropServices.Marshal]::FreeHGlobal($psid) }
+# Get-LocalUser resolves the SID reliably; NTAccount(".\name") does not.
+$userObj = Get-LocalUser -Name $User -ErrorAction Stop
+$rc = [LsaRights]::AddBatchLogon($userObj.SID.GetBinaryForm())
+if ($rc -eq 0) {
+    Write-Host "BATCHLOGON_GRANTED user=$User"
+} else {
+    # LSA returns an NTSTATUS; low word is the Win32 code. Surface but don't
+    # necessarily fail: many runners already grant batch logon via policy.
+    Write-Host "BATCHLOGON_WARN user=$User ntstatus=0x$($rc.ToString('X8'))"
 }
