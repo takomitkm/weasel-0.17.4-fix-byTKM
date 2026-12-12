@@ -135,9 +135,10 @@ jobs:
           # Launch the harness itself under User A via scheduled task (no SeTcb
           # needed). --assert-standard makes the harness fail if the token is
           # elevated / admin.
-          pwsh -NoProfile -File poc/ncalrpc/runas_task.ps1 `
+          $harnessArgs = '--assert-standard --out "{0}"' -f "$d\tests.out"
+          pwsh -NoProfile -File poc/ncalrpc/runas_cplw.ps1 `
             -User $env:UserA -Password $env:PW `
-            -Exe "$d\tests_poc.exe" -Arguments "--assert-standard" `
+            -Exe "$d\tests_poc.exe" -Arguments $harnessArgs `
             -WorkDir $d -OutFile "$d\tests.out" -TimeoutSec 600
           Write-Host "---- tests_poc output (User A) ----"
           Get-Content "$d\tests.out"
@@ -189,9 +190,10 @@ jobs:
           # 2) Run a client AS User B against that same endpoint via the SAME
           #    credential helper (Start-Process -Credential). It must be denied.
           Remove-Item "$dirB\cliB.out" -ErrorAction SilentlyContinue
-          pwsh -NoProfile -File poc/ncalrpc/runas_task.ps1 `
+          $clientArgs = '--out "{0}" info' -f "$dirB\cliB.out"
+          pwsh -NoProfile -File poc/ncalrpc/runas_cplw.ps1 `
             -User $env:UserB -Password $env:PW `
-            -Exe "$dirB\client_poc.exe" -Arguments "info" `
+            -Exe "$dirB\client_poc.exe" -Arguments $clientArgs `
             -WorkDir $dirB -OutFile "$dirB\cliB.out" -TimeoutSec 90
           $bExit = $LASTEXITCODE
           $bOut  = if (Test-Path "$dirB\cliB.out") { Get-Content "$dirB\cliB.out" -Raw } else { '' }
@@ -220,8 +222,9 @@ jobs:
           # Query server identity as User A (self): proves account-level, NOT
           # executable-level identity. Recorded, not a hard gate (README marks
           # ncalrpc+WINNT mutual auth as CI-VERIFY).
-          pwsh -NoProfile -File poc/ncalrpc/runas_task.ps1 -User $env:UserA -Password $env:PW `
-            -Exe "$d\client_poc.exe" -Arguments "id" -WorkDir $d -OutFile "$d\id.out" -TimeoutSec 60 | Out-Null
+          $idArgs = '--out "{0}" id' -f "$d\id.out"
+          pwsh -NoProfile -File poc/ncalrpc/runas_cplw.ps1 -User $env:UserA -Password $env:PW `
+            -Exe "$d\client_poc.exe" -Arguments $idArgs -WorkDir $d -OutFile "$d\id.out" -TimeoutSec 60 | Out-Null
           Write-Host "ID=$(Get-Content "$d\id.out" -Raw)"
 
       - name: Production isolation guard (PoC must not touch Weasel build/IPC)

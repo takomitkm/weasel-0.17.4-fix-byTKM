@@ -31,15 +31,14 @@
 #include "client_lib.h"
 #include "poc_common.h"
 
-// Optional self-owned output file. cmd.exe redirection from the CI wrapper
-// proved unreliable under Start-Process -Credential, so the harness writes its
-// own transcript to --out <path> (the user has write access to this dir).
-static FILE* g_outFile = nullptr;
-static void emit(const wchar_t* s) {
-  wprintf(L"%s", s);
-  if (g_outFile) {
-    fwprintf(g_outFile, L"%s", s);
-    fflush(g_outFile);
+// Optional self-redirect: --out <path> reopens OUR stdout onto that file so the
+// transcript exists regardless of how the launcher/caller redirected handles.
+// (cmd redirection and inherited handles were both unreliable on the runner.)
+static void redirect_stdout(const wchar_t* path) {
+  FILE* f = nullptr;
+  if (_wfreopen_s(&f, path, L"w", stdout) == 0 && f) {
+    // stdout now points at the file; setvbuf unbuffered for prompt flushing.
+    setvbuf(stdout, nullptr, _IONBF, 0);
   }
 }
 static int g_pass = 0;
@@ -242,7 +241,7 @@ int wmain(int argc, wchar_t** argv) {
       expectStandard = true;
   }
   if (outPath)
-    g_outFile = _wfopen(outPath, L"wb");
+    redirect_stdout(outPath);
   g_deadline = GetTickCount64() + 180000;  // 3-minute global budget
 
   // R19 precondition (identity proof is done by the CI task runner too):

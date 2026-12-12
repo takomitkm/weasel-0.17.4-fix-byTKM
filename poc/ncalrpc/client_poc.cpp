@@ -108,14 +108,22 @@ static void op_payload(PocClient* c) {
 
 int wmain(int argc, wchar_t** argv) {
   const wchar_t* principal = nullptr;
+  const wchar_t* outPath = nullptr;
   std::vector<wchar_t*> pos;
   for (int i = 1; i < argc; ++i) {
     if (!wcscmp(argv[i], L"--endpoint") && i + 1 < argc)
       g_endpoint = argv[++i];
     else if (!wcscmp(argv[i], L"--principal") && i + 1 < argc)
       principal = argv[++i];
+    else if (!wcscmp(argv[i], L"--out") && i + 1 < argc)
+      outPath = argv[++i];
     else
       pos.push_back(argv[i]);
+  }
+  if (outPath) {
+    FILE* f = nullptr;
+    if (_wfreopen_s(&f, outPath, L"w", stdout) == 0 && f)
+      setvbuf(stdout, nullptr, _IONBF, 0);
   }
   if (pos.empty()) {
     usage();
