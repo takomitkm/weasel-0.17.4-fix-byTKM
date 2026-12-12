@@ -149,15 +149,21 @@ static bool server_alive() {
 // exceptions whose code IS the RPC_STATUS.
 enum Probe { P_OK, P_UNAVAILABLE, P_REJECTED };
 static Probe probe_ping(handle_t h) {
+  // RpcTryExcept is the RPC-sanctioned SEH wrapper; it has the same semantics
+  // as __try/__except but avoids MSVC C2712 in a C++ translation unit that also
+  // contains objects with destructors.
   DWORD code = 0;
-  __try {
+  RpcTryExcept {
     (void)Ping(h, 1);
     return P_OK;
-  } __except ((code = GetExceptionCode(), EXCEPTION_EXECUTE_HANDLER)) {
   }
+  RpcExcept(1) {
+    code = RpcExceptionCode();
+  }
+  RpcEndExcept
   if (code == (DWORD)RPC_S_SERVER_UNAVAILABLE)
     return P_UNAVAILABLE;
-  return P_REJECTED;  // UNKNOWN_IF / WRONG_STUB_VERSION / ACCESS_DENIED / ...
+  return P_REJECTED;
 }
 
 // After the server reports READY, open + confirm the v1 interface answers.
@@ -182,6 +188,34 @@ void* __RPC_USER midl_user_allocate(size_t b) {
 }
 void __RPC_USER midl_user_free(void* p) {
   free(p);
+}
+
+// SEH-isolated call helpers (no C++ objects with destructors in these
+// functions, so MSVC C2712 does not apply). Return true if an RPC exception
+// was raised; false on success.
+static bool guarded_payload(long len, wchar_t* data, handle_t h) {
+  RpcTryExcept { PayloadProbe(h, len, data); return false; }
+  RpcExcept(1) { return true; }
+  RpcEndExcept
+}
+static bool guarded_ping_expect_fail(handle_t h) {
+  RpcTryExcept { (void)Ping(h, 9); return false; }
+  RpcExcept(1) { return true; }
+  RpcEndExcept
+}
+static bool guarded_commit_chain(handle_t h) {
+  RpcTryExcept {
+    RpcClientInfo ci = {};
+    wcscpy_s(ci.clientApp, L"r18");
+    RpcSessionId sid = 0;
+    long err = 0;
+    StartSession(h, ci, 9001, &sid, &err);
+    long committed = 0;
+    CommitComposition(h, sid, 9002, &committed, &err);
+    return false;
+  }
+  RpcExcept(1) { return true; }
+  RpcEndExcept
 }
 
 int wmain(int argc, wchar_t** argv) {
@@ -270,25 +304,13 @@ int wmain(int argc, wchar_t** argv) {
   {
     // R6: legal max (4096 == POC_MAX_PAYLOAD_CHARS). Must reach the manager.
     std::vector<wchar_t> good(4096, L'x');
-    bool r6 = false;
-    __try {
-      PayloadProbe(c.binding, 4096, good.data());
-      r6 = true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-      r6 = false;
-    }
+    bool r6 = !guarded_payload(4096, good.data(), c.binding);
     chk(L"R6-maxpayload", r6, L"legal 4096 payload rejected");
 
     // R7: over-limit (5000 > 4096). NDR + [range] must reject before the
     // manager runs; RPC raises INVALID_BOUND/BAD_STUB_DATA.
     std::vector<wchar_t> over(5000, L'x');
-    bool r7 = false;
-    __try {
-      PayloadProbe(c.binding, 5000, over.data());
-      r7 = false;  // unexpectedly accepted
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-      r7 = true;  // rejected at unmarshal time
-    }
+    bool r7 = guarded_payload(5000, over.data(), c.binding);  // rejected?
     chk(L"R7-overlimit", r7, L"over-limit payload NOT rejected");
 
     // R8 uses the fixed structs; keep the old business-arg check too.
@@ -449,16 +471,7 @@ int wmain(int argc, wchar_t** argv) {
     bool got = (g18 == G_READY) && wait_ready(endpoint, &ck, NULL);
     bool clientSawFailure = false;
     if (got) {
-      long committed = 0, err = 0;
-      __try {
-        RpcClientInfo ci = {};
-        wcscpy_s(ci.clientApp, L"r18");
-        RpcSessionId sid = 0;
-        StartSession(ck.binding, ci, 9001, &sid, &err);
-        CommitComposition(ck.binding, sid, 9002, &committed, &err);
-      } __except (EXCEPTION_EXECUTE_HANDLER) {
-        clientSawFailure = true;  // server died after the effect, before reply
-      }
+      clientSawFailure = guarded_commit_chain(ck.binding);
     }
     PocClientClose(&ck);
     PocState s = {};
