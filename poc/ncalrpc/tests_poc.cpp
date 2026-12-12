@@ -131,6 +131,24 @@ static ServerGate launch_server(const std::wstring& extraArgs, bool track,
       break;
     Sleep(100);
   }
+  if (gate != G_READY && gate != G_DUP) {
+    // Surface the server's own status (or its absence) to the transcript.
+    FILE* mf = _wfopen(marker.c_str(), L"rb");
+    if (mf) {
+      char mb[256] = {0};
+      size_t mn = fread(mb, 1, sizeof(mb) - 1, mf);
+      fclose(mf);
+      mb[mn] = 0;
+      line(L"NOTE server_marker=%S", mb);
+    } else {
+      line(L"NOTE server_marker=<absent>");
+    }
+    if (track) {
+      DWORD ec = 0;
+      GetExitCodeProcess(pi.hProcess, &ec);
+      line(L"NOTE server_exit=%lu", (unsigned long)ec);
+    }
+  }
   if (!track) {
     TerminateProcess(pi.hProcess, 0);
     WaitForSingleObject(pi.hProcess, 2000);
@@ -203,6 +221,13 @@ void __RPC_USER midl_user_free(void* p) {
 // SEH-isolated call helpers (no C++ objects with destructors in these
 // functions, so MSVC C2712 does not apply). Return true if an RPC exception
 // was raised; false on success.
+// Guarded scalar Ping for hot loops: returns false instead of raising.
+static bool guarded_ping_ok(handle_t h, long sid, long expect) {
+  RpcTryExcept { return Ping(h, (RpcSessionId)sid) == expect; }
+  RpcExcept(1) { return false; }
+  RpcEndExcept
+}
+
 static bool guarded_payload(long len, wchar_t* data, handle_t h) {
   RpcTryExcept { PayloadProbe(h, len, data); return false; }
   RpcExcept(1) { return true; }
@@ -284,10 +309,11 @@ int wmain(int argc, wchar_t** argv) {
     QueryPerformanceFrequency(&f);
     for (int i = 0; i < N; ++i) {
       QueryPerformanceCounter(&a);
-      long r = Ping(c.binding, (RpcSessionId)(i & 0x7fff) + 1);
+      long sid4 = (long)((i & 0x7fff) + 1);
+      bool r = guarded_ping_ok(c.binding, sid4, sid4);
       QueryPerformanceCounter(&b);
       lat.push_back((double)(b.QuadPart - a.QuadPart) * 1000.0 / f.QuadPart);
-      if (r == 0) {
+      if (!r) {
         ok = false;
         break;
       }
@@ -387,7 +413,7 @@ int wmain(int argc, wchar_t** argv) {
   {
     bool ok = true;
     for (int i = 0; i < 200; ++i)
-      if (Ping(c.binding, (RpcSessionId)(i + 1)) != (i + 1)) {
+      if (!guarded_ping_ok(c.binding, i + 1, i + 1)) {
         ok = false;
         break;
       }
@@ -465,7 +491,8 @@ int wmain(int argc, wchar_t** argv) {
   {
     launch_server(L"", true);
     PocClient c2;
-    bool r = wait_ready(endpoint, &c2, NULL) && Ping(c2.binding, 77) == 77;
+    bool r = wait_ready(endpoint, &c2, NULL) &&
+             guarded_ping_ok(c2.binding, 77, 77);
     chk(L"R11-rebind", r);
     PocClientClose(&c2);
   }
@@ -512,7 +539,8 @@ int wmain(int argc, wchar_t** argv) {
     PocClient sc;
     bool ok = wait_ready(endpoint, &sc, NULL);
     for (int i = 0; i < 1000 && ok; ++i) {
-      if (Ping(sc.binding, (RpcSessionId)(i % 1000 + 1)) == 0) {
+      long sid20 = (long)(i % 1000 + 1);
+      if (!guarded_ping_ok(sc.binding, sid20, sid20)) {
         ok = false;
         break;
       }
