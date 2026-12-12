@@ -54,6 +54,14 @@ public static class Cplw {
         string applicationName, string commandLine, int creationFlags,
         IntPtr environment, string currentDirectory,
         ref STARTUPINFO si, out PROCESS_INFORMATION pi);
+    [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    public static extern bool LogonUserW(string user, string domain, string password,
+        int logonType, int logonProvider, out IntPtr token);
+    [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    public static extern bool CreateProcessWithTokenW(IntPtr token, int logonFlags,
+        string applicationName, string commandLine, int creationFlags,
+        IntPtr environment, string currentDirectory,
+        ref STARTUPINFO si, out PROCESS_INFORMATION pi);
     [DllImport("kernel32.dll", SetLastError = true)]
     public static extern uint WaitForSingleObject(IntPtr h, uint ms);
     [DllImport("kernel32.dll", SetLastError = true)]
@@ -84,15 +92,25 @@ if ($Arguments -and $Arguments.Trim().Length -gt 0) { $cmdLine += ' ' + $Argumen
 $pi = New-Object Cplw+PROCESS_INFORMATION
 $userOnly = $User
 $domain = $env:COMPUTERNAME
-# logonFlags = 0: do NOT use LOGON_WITH_PROFILE. A just-created local user has
-# no profile directory yet, and LOGON_WITH_PROFILE returns ERROR_PATH_NOT_FOUND
-# (win32=3) in that state. CREATE_NO_WINDOW = 0x08000000.
-$ok = [Cplw]::CreateProcessWithLogonW($userOnly, $domain, $Password, 0,
-    $null, $cmdLine, 0x08000000, [IntPtr]::Zero, $WorkDir, [ref]$si, [ref]$pi)
+# CreateProcessWithLogonW kept returning ERROR_PATH_NOT_FOUND (win32=3) for a
+# freshly-created local user on this runner. The documented fallback is
+# LogonUser + CreateProcessWithTokenW (assumes SeImpersonatePrivilege, which an
+# elevated admin runner holds). No profile load is required.
+$token = [IntPtr]::Zero
+# 2 = LOGON32_LOGON_INTERACTIVE, 0 = LOGON32_PROVIDER_DEFAULT
+$okLogon = [Cplw]::LogonUserW($userOnly, $domain, $Password, 2, 0, [ref]$token)
+if (-not $okLogon) {
+    $errL = [Runtime.InteropServices.Marshal]::GetLastWin32Error()
+    Write-Host "RUNAS_EXIT=9001`nRUNAS_DONE"
+    throw "LogonUser failed win32=$errL for $userOnly"
+}
+$ok = [Cplw]::CreateProcessWithTokenW($token, 0, $null, $cmdLine, 0x08000000,
+    [IntPtr]::Zero, $WorkDir, [ref]$si, [ref]$pi)
+[Cplw]::CloseHandle($token) | Out-Null
 if (-not $ok) {
     $err = [Runtime.InteropServices.Marshal]::GetLastWin32Error()
     Write-Host "RUNAS_EXIT=9001`nRUNAS_DONE"
-    throw "CreateProcessWithLogonW failed win32=$err for $userOnly"
+    throw "CreateProcessWithTokenW failed win32=$err for $userOnly"
 }
 Write-Host "RUNAS_PID=$($pi.dwProcessId)"
 $wait = [Cplw]::WaitForSingleObject($pi.hProcess, [uint32]($TimeoutSec * 1000))
