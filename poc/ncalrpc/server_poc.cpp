@@ -463,7 +463,10 @@ static void write_ready(const wchar_t* path, const wchar_t* tag,
   FILE* f = _wfopen(path, L"wb");
   if (!f)
     return;
-  fwprintf(f, L"%s code=%lu\n", tag, code);
+  // Narrow stream + %ls so the marker is plain ASCII. A wide-oriented
+  // fwprintf wrote UTF-16 (NUL bytes); the harness's fread/strstr then saw
+  // only the first character ("R" instead of "READY").
+  fprintf(f, "%ls code=%lu\n", tag, code);
   fclose(f);
 }
 
