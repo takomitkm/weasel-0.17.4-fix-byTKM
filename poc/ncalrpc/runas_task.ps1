@@ -39,7 +39,10 @@ $lines = @(
 )
 [System.IO.File]::WriteAllText($wrapper, ($lines -join "`r`n") + "`r`n", [System.Text.Encoding]::ASCII)
 
-$p = Start-Process -FilePath $wrapper `
+# CreateProcessWithLogonW (used by -Credential) needs a real EXE: a bare .cmd
+# path is not directly executable. Launch cmd.exe /c <wrapper> instead.
+$p = Start-Process -FilePath "$env:SystemRoot\System32\cmd.exe" `
+                   -ArgumentList @('/c', $wrapper) `
                    -WorkingDirectory $WorkDir `
                    -Credential $cred `
                    -WindowStyle Hidden `
