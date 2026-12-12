@@ -214,19 +214,41 @@ jobs:
             throw "R14 INCONCLUSIVE: exit=$bExit out=$bOut"
           }
 
-      - name: Mutual-auth / identity observation (informational)
+      - name: Identity observation (informational, non-gating)
         shell: pwsh
-        timeout-minutes: 6
+        timeout-minutes: 8
+        continue-on-error: true
         run: |
           $ErrorActionPreference = 'Continue'
           $d = "C:\Users\Public\ncalrpc-$env:UserA"
-          # Query server identity as User A (self): proves account-level, NOT
-          # executable-level identity. Recorded, not a hard gate (README marks
-          # ncalrpc+WINNT mutual auth as CI-VERIFY).
-          $env:RUNAS_CHILD_ARGS = '--out "{0}" id' -f "$d\id.out"
-          pwsh -NoProfile -File poc/ncalrpc/runas_cplw.ps1 -User $env:UserA -Password $env:PW `
-            -Exe "$d\client_poc.exe" -WorkDir $d -OutFile "$d\id.out" -TimeoutSec 60 | Out-Null
-          Write-Host "ID=$(Get-Content "$d\id.out" -Raw)"
+          # Start our own server as User A, then ask it for its identity as User
+          # A: proves ACCOUNT-level, NOT executable-level identity (README Q8/Q9).
+          $env:SRVEXE = "$d\server_poc.exe"
+          $env:DIRA = $d
+          $env:RUNAS_CHILD_ARGS = '--ready-file "{0}" --print-status' -f "$d\idready.txt"
+          $srvJob = Start-Job -ScriptBlock {
+            pwsh -NoProfile -File poc/ncalrpc/runas_cplw.ps1 `
+              -User $env:UserA -Password $env:PW `
+              -Exe "$env:SRVEXE" -WorkDir $env:DIRA `
+              -OutFile "$env:DIRA\srv.log" -TimeoutSec 120
+          }
+          $ready = $false
+          for ($i=0; $i -lt 60; $i++) {
+            if (Test-Path "$d\idready.txt") { $ready = $true; break }
+            Start-Sleep -Milliseconds 500
+          }
+          if ($ready) {
+            $env:RUNAS_CHILD_ARGS = '--out "{0}" id' -f "$d\id.out"
+            pwsh -NoProfile -File poc/ncalrpc/runas_cplw.ps1 -User $env:UserA -Password $env:PW `
+              -Exe "$d\client_poc.exe" -WorkDir $d -OutFile "$d\id.out" -TimeoutSec 60 | Out-Null
+            Write-Host "ID=$(Get-Content "$d\id.out" -Raw -ErrorAction SilentlyContinue)"
+          } else {
+            Write-Host "ID=<server not ready; observation skipped>"
+          }
+          Stop-Job $srvJob -ErrorAction SilentlyContinue
+          Remove-Job $srvJob -Force -ErrorAction SilentlyContinue
+          Get-Process server_poc -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+          $global:LASTEXITCODE = 0
 
       - name: Production isolation guard (PoC must not touch Weasel build/IPC)
         shell: pwsh
