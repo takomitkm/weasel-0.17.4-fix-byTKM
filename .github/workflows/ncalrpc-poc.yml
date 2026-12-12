@@ -311,3 +311,129 @@ jobs:
           an experiment; binaries are built in-runner, not committed).
           '@
           $summary | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8
+
+  # ---------------------------------------------------------------------------
+  # Production regression: this fork suppresses push-triggered ci.yml on
+  # non-default branches, so run the SAME production MSBuild path + Named Pipe
+  # IPC regression here, unchanged from ci.yml (msbuild variant).
+  # ---------------------------------------------------------------------------
+  weasel-regression:
+    runs-on: windows-2022
+    timeout-minutes: 60
+    env:
+      boost_version: 1.84.0
+      BOOST_ROOT: ${{ github.workspace }}\deps\boost_1_84_0
+      SDKVER: 10.0.19041.0
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+          fetch-depth: 0
+
+      - name: Fetch all tags
+        run: git fetch --tags
+
+      - name: Configure build environment
+        shell: bash
+        run: |
+          cp env.vs2022.bat env.bat
+          echo git_ref_name="$(git describe --always)" >> $GITHUB_ENV
+
+      - name: Cache Boost
+        id: cache-boost
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.BOOST_ROOT }}
+          key: ${{ runner.os }}-boost-${{ env.boost_version }}
+
+      - name: Install Boost
+        if: steps.cache-boost.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          ./install_boost.bat
+          ./build.bat boost arm64
+
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          sdk: ${{ env.SDKVER }}
+
+      - name: cache bundled winsparkle
+        id: cache-winsparkle
+        uses: actions/cache@v4
+        with:
+          path: |
+            ${{ github.workspace }}\winsparkle\x64\Release\WinSparkle.dll
+            ${{ github.workspace }}\winsparkle\x64\Release\WinSparkle.lib
+            ${{ github.workspace }}\winsparkle\Release\WinSparkle.dll
+            ${{ github.workspace }}\winsparkle\Release\WinSparkle.lib
+          key: ${{ runner.os }}-winsparkle-v0.9.2-bundled
+          restore-keys: |
+            winsparkle-v0.9.2-bundled
+
+      - name: Build bundled winsparkle
+        if: steps.cache-winsparkle.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (Test-Path winsparkle) { Remove-Item -Recurse -Force winsparkle }
+          git clone https://github.com/vslavik/winsparkle.git -b v0.9.2 --depth 1
+          cd winsparkle
+          git submodule update --init --recursive
+          copy ..\bundled_winsparkle.patch .
+          git apply bundled_winsparkle.patch
+          nuget restore
+          msbuild -m -t:Build -p:Configuration=Release -p:Platform=x64 WinSparkle.sln
+          msbuild -m -t:Build -p:Configuration=Release -p:Platform=Win32 WinSparkle.sln
+
+      - name: Install WinSparkle files
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          copy .\winsparkle\x64\Release\WinSparkle.dll .\output\
+          copy .\winsparkle\x64\Release\WinSparkle.lib .\lib64\
+          copy .\winsparkle\Release\WinSparkle.dll .\output\Win32\
+          copy .\winsparkle\Release\WinSparkle.lib .\lib\
+
+      - name: Get Rime files
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          .\get-rime.ps1 -use dev
+
+      - name: Build data
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          .\build.bat data
+
+      - name: Build Weasel
+        shell: pwsh
+        id: build_weasel
+        run: |
+          $ErrorActionPreference = 'Stop'
+          .\build.bat arm64 installer
+          if ($LASTEXITCODE -ne 0) { throw "production Weasel build failed rc=$LASTEXITCODE" }
+
+      - name: Build Named Pipe IPC regression
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $solutionDir = (Resolve-Path .).Path + '\'
+          msbuild.exe test\TestResponseParser\TestResponseParser.vcxproj /p:Configuration=Debug /p:Platform=x64 /p:SolutionDir=$solutionDir /p:WindowsTargetPlatformVersion=$env:SDKVER /fl7
+          if ($LASTEXITCODE -ne 0) { throw "TestResponseParser build failed with exit code $LASTEXITCODE" }
+
+      - name: Run Named Pipe IPC regression
+        shell: pwsh
+        timeout-minutes: 10
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $exe = Get-ChildItem -Path . -Recurse -Filter TestResponseParser.exe |
+            Where-Object { $_.FullName -like '*\msbuild\Debug\x64\*' } |
+            Select-Object -First 1
+          if (-not $exe) { throw 'TestResponseParser.exe not found under msbuild\Debug\x64' }
+          $hash = (Get-FileHash $exe.FullName -Algorithm SHA256).Hash
+          Write-Host "IPC test ref=$env:git_ref_name sha256=$hash"
+          $cmdLine = 'echo. | "{0}"' -f $exe.FullName
+          & cmd.exe /c $cmdLine 2>&1 | Tee-Object -FilePath test-response-parser.log
+          if ($LASTEXITCODE -ne 0) { throw "Named Pipe IPC regression failed rc=$LASTEXITCODE" }
+          Write-Host "PROD_REGRESSION=PASS"
