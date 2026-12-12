@@ -4,6 +4,7 @@
 #include "WeaselRpcPoc.h"   // generated: typed client stubs incl. async BlockingOp
 #include <stdio.h>
 #include <string.h>
+#include <vector>
 
 std::wstring PocMakeStringBinding(const wchar_t* endpoint) {
   // Build via the runtime so the grammar (no object UUID, no network address ->
@@ -20,7 +21,9 @@ std::wstring PocMakeStringBinding(const wchar_t* endpoint) {
     s += L"]";
     return s;
   }
-  std::wstring result(composed);
+  // RPC_WSTR is wchar_t* on modern SDKs; if the SDK typedefs it to
+  // unsigned short*, go through a wide-char reinterpretation.
+  std::wstring result(reinterpret_cast<const wchar_t*>(composed));
   RpcStringFreeW(&composed);
   return result;
 }
@@ -29,8 +32,9 @@ RPC_STATUS PocClientOpen(PocClient* c,
                          const wchar_t* endpoint,
                          const wchar_t* serverPrincipal) {
   c->wstrBinding = PocMakeStringBinding(endpoint);
-  RPC_STATUS st = RpcBindingFromStringBindingW(c->wstrBinding.c_str(),
-                                               &c->binding);
+  std::vector<wchar_t> mutableBinding(c->wstrBinding.begin(), c->wstrBinding.end());
+  mutableBinding.push_back(0);
+  RPC_STATUS st = RpcBindingFromStringBindingW(mutableBinding.data(), &c->binding);
   if (st != RPC_S_OK)
     return st;
 
@@ -92,10 +96,17 @@ int PocClientBlockingOpTimeout(PocClient* c,
     return -1;
 
   long finishedLocal = 0;
-  st = BlockingOp(&as, c->binding, mode, waitMs, &finishedLocal);
-  if (st != RPC_S_OK && st != RPC_S_CALL_IN_PROGRESS) {
-    CloseHandle(as.u.hEvent);
-    return -(int)st;
+  // The generated stub for a [async] IDL procedure whose return type is void
+  // returns void; failures arrive as RPC exceptions. Guard the call with SEH
+  // and capture the exception code as the RPC status.
+  DWORD callException = 0;
+  __try {
+    BlockingOp(&as, c->binding, mode, waitMs, &finishedLocal);
+  } __except ((callException = GetExceptionCode(), EXCEPTION_EXECUTE_HANDLER)) {
+    if (callException != 0) {
+      CloseHandle(as.u.hEvent);
+      return -(int)callException;
+    }
   }
 
   DWORD wait = WaitForSingleObject(as.u.hEvent, (DWORD)timeoutMs);

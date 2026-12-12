@@ -109,6 +109,9 @@ jobs:
             Write-Host "MIDLGEN $f $((Get-Item $p).Length)bytes"
           }
           # Confirm the generated client/server stubs compiled to objects.
+          # Print the exact generated async prototypes so a signature mismatch
+          # is diagnosable from CI logs without a local Windows SDK (AGENTS.md).
+          Select-String -Path poc/ncalrpc/build/WeaselRpcPoc.h -Pattern 'BlockingOp' | ForEach-Object { Write-Host ('SIG ' + $_.Line.Trim()) }
           foreach ($f in 'WeaselRpcPoc_c.obj','WeaselRpcPoc_s.obj') {
             if (-not (Test-Path (Join-Path 'poc/ncalrpc/build' $f))) { throw "missing $f" }
           }
