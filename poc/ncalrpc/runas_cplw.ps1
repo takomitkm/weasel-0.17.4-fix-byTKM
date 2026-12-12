@@ -84,8 +84,10 @@ if ($Arguments -and $Arguments.Trim().Length -gt 0) { $cmdLine += ' ' + $Argumen
 $pi = New-Object Cplw+PROCESS_INFORMATION
 $userOnly = $User
 $domain = $env:COMPUTERNAME
-# CreateProcessWithLogonW: LOGON_WITH_PROFILE = 1, CREATE_NO_WINDOW = 0x08000000
-$ok = [Cplw]::CreateProcessWithLogonW($userOnly, $domain, $Password, 1,
+# logonFlags = 0: do NOT use LOGON_WITH_PROFILE. A just-created local user has
+# no profile directory yet, and LOGON_WITH_PROFILE returns ERROR_PATH_NOT_FOUND
+# (win32=3) in that state. CREATE_NO_WINDOW = 0x08000000.
+$ok = [Cplw]::CreateProcessWithLogonW($userOnly, $domain, $Password, 0,
     $null, $cmdLine, 0x08000000, [IntPtr]::Zero, $WorkDir, [ref]$si, [ref]$pi)
 if (-not $ok) {
     $err = [Runtime.InteropServices.Marshal]::GetLastWin32Error()
