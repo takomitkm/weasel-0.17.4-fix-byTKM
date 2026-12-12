@@ -97,23 +97,42 @@ $domain = $env:COMPUTERNAME
 # LogonUser + CreateProcessWithTokenW (assumes SeImpersonatePrivilege, which an
 # elevated admin runner holds). No profile load is required.
 $token = [IntPtr]::Zero
+$errL = 0
+$launched = $false
 # 2 = LOGON32_LOGON_INTERACTIVE, 0 = LOGON32_PROVIDER_DEFAULT
 $okLogon = [Cplw]::LogonUserW($userOnly, $domain, $Password, 2, 0, [ref]$token)
-if (-not $okLogon) {
-    $errL = [Runtime.InteropServices.Marshal]::GetLastWin32Error()
-    Write-Host "RUNAS_EXIT=9001`nRUNAS_DONE"
-    throw "LogonUser failed win32=$errL for $userOnly"
-}
-$ok = [Cplw]::CreateProcessWithTokenW($token, 0, $null, $cmdLine, 0x08000000,
-    [IntPtr]::Zero, $WorkDir, [ref]$si, [ref]$pi)
-[Cplw]::CloseHandle($token) | Out-Null
-if (-not $ok) {
+$err = 0
+if ($okLogon) {
+    $ok = [Cplw]::CreateProcessWithTokenW($token, 0, $null, $cmdLine, 0x08000000,
+        [IntPtr]::Zero, $WorkDir, [ref]$si, [ref]$pi)
     $err = [Runtime.InteropServices.Marshal]::GetLastWin32Error()
-    Write-Host "RUNAS_EXIT=9001`nRUNAS_DONE"
-    throw "CreateProcessWithTokenW failed win32=$err for $userOnly"
+    [Cplw]::CloseHandle($token) | Out-Null
+    if ($ok) {
+        $launched = $true
+        Write-Host "RUNAS_PID=$($pi.dwProcessId)"
+        $wait = [Cplw]::WaitForSingleObject($pi.hProcess, [uint32]($TimeoutSec * 1000))
+    }
+} else {
+    $errL = [Runtime.InteropServices.Marshal]::GetLastWin32Error()
+    $err = $errL
 }
-Write-Host "RUNAS_PID=$($pi.dwProcessId)"
-$wait = [Cplw]::WaitForSingleObject($pi.hProcess, [uint32]($TimeoutSec * 1000))
+if (-not $launched) {
+    # Fallback: Start-Process -Credential (CreateProcessWithLogonW under the
+    # hood). The child self-redirects stdout via --out, so only the exit code is
+    # needed here.
+    Write-Host "RUNAS_FALLBACK=start-process win32=$err logonuser=$errL"
+    $cred = New-Object System.Management.Automation.PSCredential($User,
+        (ConvertTo-SecureString $Password -AsPlainText -Force))
+    $child = Start-Process -FilePath $Exe -ArgumentList $Arguments `
+        -WorkingDirectory $WorkDir -Credential $cred -WindowStyle Hidden -PassThru
+    if (-not $child) {
+        Write-Host "RUNAS_EXIT=9001`nRUNAS_DONE"
+        throw "all launch mechanisms failed (win32=$err; LogonUser=$errL)"
+    }
+    Write-Host "RUNAS_PID=$($child.Id)"
+    $wait = [Cplw]::WaitForSingleObject($child.Handle, [uint32]($TimeoutSec * 1000))
+    $pi.hProcess = $child.Handle
+}
 $exitCode = -1
 if ($wait -eq 0x102) {
     # WAIT_TIMEOUT
