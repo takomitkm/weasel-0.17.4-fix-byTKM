@@ -20,6 +20,7 @@
 #include <windows.h>
 #include <rpc.h>
 #include <rpcdce.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string>
@@ -30,6 +31,17 @@
 #include "client_lib.h"
 #include "poc_common.h"
 
+// Optional self-owned output file. cmd.exe redirection from the CI wrapper
+// proved unreliable under Start-Process -Credential, so the harness writes its
+// own transcript to --out <path> (the user has write access to this dir).
+static FILE* g_outFile = nullptr;
+static void emit(const wchar_t* s) {
+  wprintf(L"%s", s);
+  if (g_outFile) {
+    fwprintf(g_outFile, L"%s", s);
+    fflush(g_outFile);
+  }
+}
 static int g_pass = 0;
 static int g_fail = 0;
 static ULONGLONG g_deadline = 0;
@@ -220,12 +232,17 @@ static bool guarded_commit_chain(handle_t h) {
 int wmain(int argc, wchar_t** argv) {
   const wchar_t* endpoint = POC_ENDPOINT;
   bool expectStandard = false;
+  const wchar_t* outPath = nullptr;
   for (int i = 1; i < argc; ++i) {
     if (!wcscmp(argv[i], L"--endpoint") && i + 1 < argc)
       endpoint = argv[++i];
+    else if (!wcscmp(argv[i], L"--out") && i + 1 < argc)
+      outPath = argv[++i];
     else if (!wcscmp(argv[i], L"--assert-standard"))
       expectStandard = true;
   }
+  if (outPath)
+    g_outFile = _wfopen(outPath, L"wb");
   g_deadline = GetTickCount64() + 180000;  // 3-minute global budget
 
   // R19 precondition (identity proof is done by the CI task runner too):

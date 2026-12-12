@@ -34,7 +34,7 @@ Remove-Item $OutFile -ErrorAction SilentlyContinue
 $wrapper = Join-Path $WorkDir ("runas-" + [guid]::NewGuid().ToString("N").Substring(0,8) + ".cmd")
 $lines = @(
   '@echo off',
-  'call "' + $Exe + '" ' + $Arguments + ' > "' + $OutFile + '" 2>&1',
+  'call "' + $Exe + '" ' + $Arguments,
   'echo %ERRORLEVEL% > "' + $exitFile + '"'
 )
 [System.IO.File]::WriteAllText($wrapper, ($lines -join "`r`n") + "`r`n", [System.Text.Encoding]::ASCII)
