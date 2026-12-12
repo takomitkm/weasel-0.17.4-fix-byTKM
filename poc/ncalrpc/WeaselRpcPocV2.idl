@@ -1,0 +1,25 @@
+// WeaselRpcPocV2.idl -- same interface UUID, version(2.0). Used ONLY by the
+// version-mismatch experiment (R9): a v1.0 client must be rejected with
+// RPC_S_UNKNOWN_IF when the server registers this v2.0 ifspec.
+//
+// Procedure names differ from v1 on purpose (PingV2) to avoid C symbol
+// collisions when both stubs are linked into one server binary.
+
+#include <rpc.h>
+#include <rpcndr.h>
+
+[
+    uuid(9a9e1f37-6c2e-4f2a-9b7d-5e8f0c1a2b34),
+    version(2.0),
+    endpoint("ncalrpc:WeaselRpcPocV2"),
+    default_align(long)
+]
+interface WeaselRpcPocV2
+{
+    typedef unsigned long RpcSessionIdV2;
+
+    long PingV2(
+        [in] handle_t hBinding,
+        [in] RpcSessionIdV2 sessionId
+        );
+};

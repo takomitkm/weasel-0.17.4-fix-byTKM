@@ -1,0 +1,12 @@
+# MIDL-generated and compiled outputs for the ncalrpc PoC are produced by the
+# CI build script (or the local build.ps1) and MUST NOT be committed.
+build/
+*.obj
+*.exe
+*.ilk
+*.pdb
+# MIDL outputs if ever generated in-tree instead of build/:
+WeaselRpcPoc.h
+WeaselRpcPoc_c.c
+WeaselRpcPoc_s.c
+*.tlb

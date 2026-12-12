@@ -1,0 +1,198 @@
+// WeaselRpcPoc.idl -- MIDL interface definition for the ncalrpc PoC.
+//
+// Typed interface that replaces selected custom named-pipe frames. NOT a blob
+// wrapper: parameters/return values map to the real PipeMessage + response-line
+// protocol in include/WeaselIPC.h, WeaselIPC/WeaselClientImpl.cpp,
+// WeaselIPCServer/WeaselServerImpl.cpp and RimeWithWeasel/RimeWithWeasel.cpp.
+//
+// Build (CI build script, MSVC):
+//   midl /target NT62 /acf WeaselRpcPoc.acf /notlb WeaselRpcPoc.idl
+//     -> WeaselRpcPoc.h, WeaselRpcPoc_c.c (client stub), WeaselRpcPoc_s.c
+//        (server stub).  These generated files live in build/ and are NOT
+//        committed (see .gitignore).
+// /target NT62 auto-enables /Oicf /error all /robust /protocol all.
+//
+// Out structs are fixed-size (bounded arrays), so the hot paths need no RPC
+// heap allocation; the runtime allocators are supplied for completeness.
+// Bounds mirror WEASEL_IPC_BUFFER_SIZE (4 KB) of the pipe channel.
+
+#include <rpc.h>
+#include <rpcndr.h>
+
+// Dedicated PoC interface UUID (not the production interface). version(1.0):
+// major 1 mirrors WEASEL_IPC_PROTOCOL_VERSION as the compatibility epoch. A
+// client built for a different interface version fails at the runtime with
+// RPC_S_UNKNOWN_IF before any manager runs -- that is test R9.
+[
+    uuid(9a9e1f37-6c2e-4f2a-9b7d-5e8f0c1a2b34),
+    version(1.0),
+    endpoint("ncalrpc:WeaselRpcPoc"),
+    default_align(long)
+]
+interface WeaselRpcPoc
+{
+    typedef unsigned long RpcSessionId;
+    // KeyEvent packed form: keycode:16 | mask:16 (include/KeyEvent.h).
+    typedef unsigned long KeyEventPacked;
+
+    const long POC_MAX_SCHEMA_CHARS = 64;
+    const long POC_MAX_TEXT_CHARS   = 2048;   // wchar chars, ~4 KB like the pipe
+    const long POC_MAX_COMM_LINES   = 8;
+    const long POC_MAX_LINE_CHARS   = 128;
+    const long POC_MAX_CANDIDATES   = 8;
+    const long POC_MAX_PAYLOAD_CHARS = 4096;
+
+    // Bounded string array types. Declaring each as a typedef'd fixed array
+    // marked [string] is the canonical MIDL form (avoids ambiguous attributes on
+    // multi-dimensional raw arrays).
+    typedef [string] wchar_t Wstr64[POC_MAX_SCHEMA_CHARS];
+    typedef [string] wchar_t Wstr2048[POC_MAX_TEXT_CHARS];
+    typedef [string] wchar_t Wstr128[POC_MAX_LINE_CHARS];
+    typedef [string] wchar_t Wstr8[8];
+    typedef [string] wchar_t Wstr128id[128];
+
+    // ---- request side --------------------------------------------------
+    typedef struct tagRpcClientInfo
+    {
+        Wstr64 clientApp;
+        Wstr8  clientType;
+    } RpcClientInfo;
+
+    // ---- response payloads (typed; replace response lines) -------------
+    typedef struct tagRpcStatusReply
+    {
+        Wstr64 schemaName;
+        Wstr64 schemaId;
+        long asciiMode;
+        long composing;
+        long disabled;
+        long fullShape;
+    } RpcStatusReply;
+
+    typedef struct tagRpcContextReply
+    {
+        Wstr2048 preedit;
+        Wstr2048 aux;
+        long currentPage;
+        long totalPages;
+        long highlighted;
+        long isLastPage;
+        // Array of bounded strings: canonical MIDL form (typedef'd element).
+        Wstr128 candies[POC_MAX_CANDIDATES];
+        [range(0, POC_MAX_CANDIDATES)] long candyCount;
+    } RpcContextReply;
+
+    typedef struct tagRpcKeyReply
+    {
+        long eaten;
+        long errorCode;
+        [range(0, POC_MAX_COMM_LINES)] long commLineCount;
+        Wstr128 commLines[POC_MAX_COMM_LINES];
+        RpcContextReply context;
+        RpcStatusReply status;
+    } RpcKeyReply;
+
+    // Application-level server identity. NOTE: this reports the ACCOUNT the
+    // server runs under (and its PID); it does NOT attest the executable
+    // identity -- another process of the same user answers the same way. Kept
+    // to make the "account != executable" limit concrete (see README Q8/Q9).
+    typedef struct tagRpcServerIdentity
+    {
+        Wstr128id userName;
+        unsigned long pid;
+        long protocolVersion;
+    } RpcServerIdentity;
+
+    // ---- operations ---------------------------------------------------
+
+    // WEASEL_IPC_ECHO -> OnEcho -> RequestHandler::FindSession. Read-only,
+    // idempotent, retry-safe.
+    long Ping(
+        [in] handle_t hBinding,
+        [in] RpcSessionId sessionId
+        );
+
+    // Handshake replacing the protocol.version= response line. Read-only.
+    void GetProtocolInfo(
+        [in] handle_t hBinding,
+        [out] long *protocolVersion,
+        [out] RpcStatusReply *status
+        );
+
+    // Server identity query for the endpoint-hijack / identity experiments.
+    void QueryServerIdentity(
+        [in] handle_t hBinding,
+        [out] RpcServerIdentity *identity
+        );
+
+    // WEASEL_IPC_START_SESSION. Side-effecting (librime session + a
+    // WeaselSessionId). NOT retry-safe: replay can spawn a duplicate session.
+    // requestId is carried for the dedup experiment only (see R18).
+    void StartSession(
+        [in] handle_t hBinding,
+        [in] RpcClientInfo clientInfo,
+        [in] unsigned long requestId,
+        [out] RpcSessionId *sessionId,
+        [out] long *errorCode
+        );
+
+    // WEASEL_IPC_PROCESS_KEY_EVENT. Hot path; synchronous eaten/ignore
+    // semantics preserved. Side-effecting. NOT retry-safe.
+    void ProcessKeyEvent(
+        [in] handle_t hBinding,
+        [in] KeyEventPacked keyEvent,
+        [in] RpcSessionId sessionId,
+        [in] unsigned long requestId,
+        [out] RpcKeyReply *reply
+        );
+
+    // WEASEL_IPC_COMMIT_COMPOSITION. Strongest side effect (text reaches the
+    // host). Response loss => client cannot tell whether commit happened; never
+    // auto-retried (see R18).
+    void CommitComposition(
+        [in] handle_t hBinding,
+        [in] RpcSessionId sessionId,
+        [in] unsigned long requestId,
+        [out] long *committed,
+        [out] long *errorCode
+        );
+
+    // R6/R7 payload-boundary probe. [range] on the size, with early
+    // correspondence, is the MS-recommended IDL technique; /robust makes the NDR
+    // engine enforce it at unmarshalling time (out-of-range -> RPC_X_INVALID_
+    // BOUND before any manager code runs). The conformant array also routes the
+    // server stub through midl_user_allocate, proving the allocator wiring.
+    void PayloadProbe(
+        [in] handle_t hBinding,
+        [in, range(0, POC_MAX_PAYLOAD_CHARS)] long len,
+        [in, size_is(len)] wchar_t data[]
+        );
+
+    // ---- read-only observation procs (PoC only) -----------------------
+    // These exist so the exactly-once / duplicate-execution behaviour can be
+    // MEASURED on CI rather than asserted: SessionCount shows whether a
+    // replayed StartSession spawned an extra librime-style session, and
+    // CommitCount shows whether a replayed CommitComposition was applied
+    // twice. The RPC runtime does NOT de-duplicate side-effecting calls; a
+    // request-scoped cache would be Weasel's own responsibility (README R18).
+    long SessionCount(
+        [in] handle_t hBinding
+        );
+    long CommitCount(
+        [in] handle_t hBinding,
+        [in] RpcSessionId sessionId
+        );
+
+    // PoC-only async control for timeout/cancel tests A-E. Sync timeout
+    // (RpcBindingSetOption RPC_C_OPT_CALL_TIMEOUT, RpcMgmtSetComTimeout) and
+    // cancel (RpcCancelThreadEx) are documented no-ops on ncalrpc, so
+    // cancel/timeout MUST go async. Declared [async] in the ACF.
+    // mode: 0=immediate, 1=hang ignoring cancel, 2=poll RpcServerTestCancel
+    // and abort, 3=hang then complete normally after client cancel.
+    void BlockingOp(
+        [in] handle_t hBinding,
+        [in, range(0, 3)] long mode,
+        [in] unsigned long waitMs,
+        [out] long *serverFinished
+        );
+};

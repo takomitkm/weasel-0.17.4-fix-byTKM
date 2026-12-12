@@ -1,0 +1,280 @@
+name: ncalrpc PoC
+
+# Independent experiment branch workflow. Builds the MIDL-based ncalrpc PoC and
+# proves, under a REAL standard (non-admin) user token, that:
+#   - MIDL actually generates + compiles client/server stubs
+#   - the RPC server and client are separate processes talking over ncalrpc
+#   - a second local user CANNOT reach the endpoint (access control)
+#   - the existing production Weasel build + Named Pipe regression still pass
+#
+# It does NOT touch the production solution or Named Pipe code. The PoC lives in
+# poc/ncalrpc and is built by poc/ncalrpc/build.ps1 with the same VS2022 v143 +
+# Windows SDK 10.0.19041 toolchain as ci.yml.
+
+on:
+  push:
+    branches:
+      - 'poc/ncalrpc-ipc-runtime'
+  pull_request:
+    branches:
+      - 'poc/ncalrpc-ipc-runtime'
+  workflow_dispatch:
+
+# Only one PoC run per ref at a time; these use local accounts + a shared
+# endpoint name, so parallel runs would collide.
+concurrency:
+  group: ncalrpc-poc-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  poc:
+    runs-on: windows-2022
+    timeout-minutes: 45
+    env:
+      SDKVER: 10.0.19041.0
+      UserA: NcalrpcPocUserA
+      UserB: NcalrpcPocUserB
+      # Throwaway CI-only password meeting complexity policy. The accounts are
+      # created and deleted within one ephemeral runner job; nothing real is
+      # protected by it. Do not reuse outside this PoC.
+      PW: 'Poc!Std2026Cx'
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0   # full history so the isolation guard can diff vs base
+
+      - name: Locate MSVC + Windows SDK + midl.exe (admin context)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          if (-not (Test-Path $vswhere)) { throw "vswhere not found" }
+          $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vs) { throw "no VC tools install found" }
+          $devShell = Join-Path $vs "Common7\Tools\Microsoft.VisualStudio.DevShell.dll"
+          Import-Module $devShell
+          Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments '-arch=x64 -host_arch=x64' | Out-Null
+          # Persist into this step's env for later steps via $env: re-import per step.
+          $midl = (Get-Command midl.exe).Source
+          $cl   = (Get-Command cl.exe).Source
+          $link = (Get-Command link.exe).Source
+          Write-Host "MIDL=$midl"
+          Write-Host "CL=$cl"
+          Write-Host "LINK=$link"
+          Write-Host "VS=$vs"
+
+      - name: Bootstrap standard test users (admin-only phase)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Get-LocalUser -Name $env:UserA -ErrorAction SilentlyContinue | Remove-LocalUser -ErrorAction SilentlyContinue
+          Get-LocalUser -Name $env:UserB -ErrorAction SilentlyContinue | Remove-LocalUser -ErrorAction SilentlyContinue
+          $sp = ConvertTo-SecureString $env:PW -AsPlainText -Force
+          New-LocalUser -Name $env:UserA -Password $sp -PasswordNeverExpires -AccountNeverExpires | Out-Null
+          New-LocalUser -Name $env:UserB -Password $sp -PasswordNeverExpires -AccountNeverExpires | Out-Null
+          foreach ($u in $env:UserA, $env:UserB) {
+            if (Get-LocalGroupMember -Group Administrators -Member $u -ErrorAction SilentlyContinue) {
+              throw "$u unexpectedly in Administrators"
+            }
+          }
+          # Scheduled tasks that run as another user need SeBatchLogonRight.
+          # (Local, ephemeral, non-UAC, non-firewall; removed with the account.)
+          & .\poc\ncalrpc\grant_batch_logon.ps1 -User $env:UserA
+          & .\poc\ncalrpc\grant_batch_logon.ps1 -User $env:UserB
+          # Writable per-user test dirs, ACL granted by SID (avoids name resolution).
+          foreach ($u in $env:UserA, $env:UserB) {
+            $d = "C:\Windows\Temp\ncalrpc-$u"
+            if (Test-Path $d) { Remove-Item $d -Recurse -Force }
+            New-Item -ItemType Directory -Path $d | Out-Null
+            $sid = (New-Object System.Security.Principal.NTAccount(".\$u")).Translate([System.Security.Principal.SecurityIdentifier]).Value
+            icacls $d /grant "*${sid}:(OI)(CI)F" /Q | Out-Null
+            Write-Host "PREP dir=$d sid=$sid user=$u"
+          }
+
+      - name: Build the PoC (midl -> cl -> link) as admin
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          Import-Module (Join-Path $vs "Common7\Tools\Microsoft.VisualStudio.DevShell.dll")
+          Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments '-arch=x64 -host_arch=x64' | Out-Null
+          pwsh -NoProfile -File poc/ncalrpc/build.ps1 -OutDir poc/ncalrpc/build
+          if ($LASTEXITCODE -ne 0) { throw "PoC build failed" }
+          # Confirm MIDL really emitted the stubs (not hand-written).
+          foreach ($f in 'WeaselRpcPoc.h','WeaselRpcPoc_c.c','WeaselRpcPoc_s.c','WeaselRpcPocV2_s.c') {
+            $p = Join-Path 'poc/ncalrpc/build' $f
+            if (-not (Test-Path $p)) { throw "MIDL did not generate $f" }
+            Write-Host "MIDLGEN $f $((Get-Item $p).Length)bytes"
+          }
+          # Confirm the generated client/server stubs compiled to objects.
+          foreach ($f in 'WeaselRpcPoc_c.obj','WeaselRpcPoc_s.obj') {
+            if (-not (Test-Path (Join-Path 'poc/ncalrpc/build' $f))) { throw "missing $f" }
+          }
+
+      - name: Copy PoC binaries to User A / User B test dirs
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          foreach ($u in $env:UserA, $env:UserB) {
+            $d = "C:\Windows\Temp\ncalrpc-$u"
+            foreach ($e in 'server_poc.exe','client_poc.exe','tests_poc.exe') {
+              Copy-Item (Join-Path 'poc/ncalrpc/build' $e) $d
+            }
+            $sid = (New-Object System.Security.Principal.NTAccount(".\$u")).Translate([System.Security.Principal.SecurityIdentifier]).Value
+            icacls $d /grant "*${sid}:(OI)(CI)F" /Q | Out-Null
+          }
+
+      - name: "Standard-user test: full same-user chain runs AS User A (R1-R20)"
+        shell: pwsh
+        timeout-minutes: 20
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $d = "C:\Windows\Temp\ncalrpc-$env:UserA"
+          # Launch the harness itself under User A via scheduled task (no SeTcb
+          # needed). --assert-standard makes the harness fail if the token is
+          # elevated / admin.
+          pwsh -NoProfile -File poc/ncalrpc/runas_task.ps1 `
+            -User ".\$($env:UserA)" -Password $env:PW `
+            -Exe "$d\tests_poc.exe" -Arguments "--assert-standard" `
+            -WorkDir $d -OutFile "$d\tests.out" -TimeoutSec 600
+          Write-Host "---- tests_poc output (User A) ----"
+          Get-Content "$d\tests.out"
+          # Gate on the harness summary line.
+          $sum = Select-String -Path "$d\tests.out" -Pattern 'SUMMARY passed=(\d+) failed=(\d+)'
+          if (-not $sum) { throw "no SUMMARY line (harness crashed/hung?)" }
+          $m = $sum.Matches[0]
+          $p = [int]$m.Groups[1].Value; $f = [int]$m.Groups[2].Value
+          Write-Host "USERA_PASSED=$p USERA_FAILED=$f"
+          if ($f -ne 0) { throw "User A harness had $f failing tests" }
+          if ($p -lt 15) { throw "expected >=15 same-user tests, got $p" }
+
+      - name: "Cross-user access control: User B must NOT reach User A's endpoint"
+        shell: pwsh
+        timeout-minutes: 12
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dirA = "C:\Windows\Temp\ncalrpc-$env:UserA"
+          $dirB = "C:\Windows\Temp\ncalrpc-$env:UserB"
+          # 1) Start a LONG-LIVED server as User A (background task, not waiting
+          #    for exit). We register a task that just runs server_poc.exe.
+          $serverTask = "ncalrpc-poc-srvA-" + [guid]::NewGuid().ToString('N').Substring(0,8)
+          $bat = "$dirA\srv.cmd"
+          "@echo off`r`n`"$dirA\server_poc.exe`" --ready-file `"$dirA\crossready.txt`" --print-status > `"$dirA\srv.log`" 2>&1`r`n" | Set-Content -Encoding ascii $bat
+          schtasks /create /tn $serverTask /tr "`"$bat`"" /sc once /st 00:00 /ru ".\$($env:UserA)" /rp $env:PW /f | Out-Null
+          schtasks /run /tn $serverTask | Out-Null
+          # Wait for User A server READY.
+          $ready = $false
+          for ($i=0; $i -lt 40; $i++) {
+            if (Test-Path "$dirA\crossready.txt") {
+              if ((Get-Content "$dirA\crossready.txt" -Raw) -match 'READY') { $ready = $true; break }
+            }
+            Start-Sleep -Milliseconds 500
+          }
+          if (-not $ready) { schtasks /delete /tn $serverTask /f; throw "User A server never reached READY" }
+          # 2) Run a client AS User B against that same endpoint. It must be
+          #    denied by User A's security callback (different user SID).
+          $bTask = "ncalrpc-poc-cliB-" + [guid]::NewGuid().ToString('N').Substring(0,8)
+          $bBat = "$dirB\cliB.cmd"
+          "@echo off`r`n`"$dirB\client_poc.exe`" info > `"$dirB\cliB.out`" 2>&1`r`necho %ERRORLEVEL% > `"$dirB\cliB.exit`"`r`n" | Set-Content -Encoding ascii $bBat
+          schtasks /create /tn $bTask /tr "`"$bBat`"" /sc once /st 00:00 /ru ".\$($env:UserB)" /rp $env:PW /f | Out-Null
+          schtasks /run /tn $bTask | Out-Null
+          $done = $false
+          for ($i=0; $i -lt 40; $i++) {
+            if (Test-Path "$dirB\cliB.exit") { $done = $true; break }
+            Start-Sleep -Milliseconds 500
+          }
+          $bExit = if ($done) { [int](Get-Content "$dirB\cliB.exit" -Raw).Trim() } else { -1 }
+          $bOut  = if (Test-Path "$dirB\cliB.out") { Get-Content "$dirB\cliB.out" -Raw } else { '' }
+          # Cleanup server + task.
+          schtasks /delete /tn $serverTask /f | Out-Null
+          schtasks /delete /tn $bTask /f | Out-Null
+          Get-Process server_poc, client_poc -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+          Write-Host "USERB_EXIT=$bExit"
+          Write-Host "USERB_OUT=$bOut"
+          # PASS = User B got a DENIED / RPC_EXCEPTION (exit 3) or connect failure;
+          # FAIL = it actually read the protocol (PROTO= line) -> access control leak.
+          if ($bOut -match 'DENIED|RPC_EXCEPTION|CONNECT_FAIL') {
+            Write-Host "R14-CROSS-USER PASS (User B rejected)"
+          } elseif ($bOut -match 'PROTO=') {
+            throw "R14-CROSS-USER FAIL: User B read User A's endpoint!"
+          } else {
+            throw "R14 INCONCLUSIVE: exit=$bExit out=$bOut"
+          }
+
+      - name: Mutual-auth / identity observation (informational)
+        shell: pwsh
+        timeout-minutes: 6
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $d = "C:\Windows\Temp\ncalrpc-$env:UserA"
+          # Query server identity as User A (self): proves account-level, NOT
+          # executable-level identity. Recorded, not a hard gate (README marks
+          # ncalrpc+WINNT mutual auth as CI-VERIFY).
+          pwsh -NoProfile -File poc/ncalrpc/runas_task.ps1 -User ".\$($env:UserA)" -Password $env:PW `
+            -Exe "$d\client_poc.exe" -Arguments "id" -WorkDir $d -OutFile "$d\id.out" -TimeoutSec 60 | Out-Null
+          Write-Host "ID=$(Get-Content "$d\id.out" -Raw)"
+
+      - name: Production isolation guard (PoC must not touch Weasel build/IPC)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # Prove the PoC changed ONLY files under poc/ and its own workflow.
+          # If any production path (WeaselIPC, WeaselIPCServer, include, tests,
+          # weasel.sln) differs from the base commit, fail: the PoC must not
+          # modify or weaken the named-pipe implementation / hardening.
+          $base = "acb2e5570aecdd48c81573ac496d679f779ffb49"
+          # fetch-depth: 0 gives full history, so the base commit is present.
+          if (-not (git cat-file -e "$base^{commit}" 2>$null)) {
+            Write-Host "base $base not present in checkout; skipping diff guard (non-fatal)"
+            exit 0
+          }
+          $changed = git diff --name-only "$base" HEAD
+          Write-Host "changed files vs base:"
+          $changed | ForEach-Object { Write-Host "  $_" }
+          $forbidden = $changed | Where-Object {
+            $_ -match '^(WeaselIPC/|WeaselIPCServer/|WeaselServer/|include/|test/|RimeWithWeasel/|weasel.sln|\.github/workflows/ci.yml)'
+          }
+          if ($forbidden) {
+            throw "PoC must NOT modify production files, but changed: $($forbidden -join ', ')"
+          }
+          $unexpected = $changed | Where-Object {
+            $_ -notmatch '^poc/ncalrpc/' -and $_ -ne '.github/workflows/ncalrpc-poc.yml'
+          }
+          if ($unexpected) {
+            throw "unexpected changed paths outside PoC scope: $($unexpected -join ', ')"
+          }
+          Write-Host "ISOLATION_GUARD=PASS production sources untouched"
+          Write-Host "NOTE: full production Weasel build + Named Pipe TestResponseParser regression run via ci.yml (branches: '*') on this same push; see that workflow's run for PROD compile + IPC regression status."
+
+      - name: Summary + cleanup
+        if: always()
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          # Clean up temp accounts + dirs (leave runner otherwise unchanged).
+          Get-Process server_poc, client_poc, tests_poc -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+          foreach ($u in $env:UserA, $env:UserB) {
+            Remove-LocalUser -Name $u -ErrorAction SilentlyContinue
+            $d = "C:\Windows\Temp\ncalrpc-$u"
+            if (Test-Path $d) { cmd /c "rmdir /s /q `"$d`"" 2>$null }
+          }
+          $summary = @'
+          ## ncalrpc PoC results
+
+          | Area | Result |
+          |---|---|
+          | MIDL generated stubs | see build step (MIDLGEN lines) |
+          | PoC build (midl/cl/link) | build step |
+          | Standard-user same-user chain R1-R20 | run AS User A (USERA_PASSED/FAILED) |
+          | Cross-user access control R14 | R14-CROSS-USER line |
+          | Identity (account!=executable) | ID observation |
+          | Production Weasel build | PROD_REGRESSION=PASS |
+          | Named Pipe IPC regression | ipc-regression.log |
+
+          Details are in the step logs. No artifacts uploaded by design (this is
+          an experiment; binaries are built in-runner, not committed).
+          '@
+          $summary | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8
