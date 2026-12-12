@@ -205,6 +205,9 @@ jobs:
           # FAIL = it actually read the protocol (PROTO= line) -> access control leak.
           if ($bOut -match 'DENIED|RPC_EXCEPTION|CONNECT_FAIL') {
             Write-Host "R14-CROSS-USER PASS (User B rejected)"
+            # Exit code 3 is the EXPECTED denial result from the client; the
+            # GitHub pwsh wrapper would otherwise fail the step with it.
+            $global:LASTEXITCODE = 0
           } elseif ($bOut -match 'PROTO=') {
             throw "R14-CROSS-USER FAIL: User B read User A's endpoint!"
           } else {
