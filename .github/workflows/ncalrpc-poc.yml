@@ -103,8 +103,10 @@ jobs:
           New-Item -ItemType Directory -Force poc/ncalrpc/build | Out-Null
           midl.exe /nologo /target NT62 /notlb /out (Join-Path (Get-Location) 'poc/ncalrpc/build') (Join-Path (Get-Location) 'poc/ncalrpc/WeaselRpcPoc.idl')
           Write-Host "=== generated BlockingOp declarations ==="
-          Select-String -Path poc/ncalrpc/build/WeaselRpcPoc.h -Pattern 'BlockingOp' | ForEach-Object { Write-Host ('SIG_H ' + $_.Line.Trim()) }
-          Select-String -Path poc/ncalrpc/build/WeaselRpcPoc_c.c -Pattern 'BlockingOp' | ForEach-Object { Write-Host ('SIG_C ' + $_.Line.Trim()) }
+          $h = Get-Content poc/ncalrpc/build/WeaselRpcPoc.h
+          for ($i=0; $i -lt $h.Count; $i++) { if ($h[$i] -match 'BlockingOp') { for ($j=$i; $j -le ($i+9) -and $j -lt $h.Count; $j++) { Write-Host ('SIG_H ' + $h[$j]) } } }
+          $c = Get-Content poc/ncalrpc/build/WeaselRpcPoc_c.c
+          for ($i=0; $i -lt $c.Count; $i++) { if ($c[$i] -match 'Procedure BlockingOp') { for ($j=$i; $j -le ($i+12) -and $j -lt $c.Count; $j++) { Write-Host ('SIG_C ' + $c[$j]) } } }
 
       - name: Build the PoC (midl -> cl -> link) as admin
         shell: pwsh
