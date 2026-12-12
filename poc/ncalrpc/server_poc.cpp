@@ -428,20 +428,13 @@ void __RPC_USER BlockingOp(handle_t hBinding,
       *serverFinished = 1;
       break;
     case POC_BLOCK_POLL_TESTCANCEL_ABORT: {
-      // Poll RpcServerTestCancel; abort the reply if the client cancelled.
-      ULONGLONG until = GetTickCount64() + waitMs;
-      while (GetTickCount64() < until) {
-        RPC_STATUS st = RpcServerTestCancel(RpcAsyncGetCallHandle(pAsync));
-        if (st == RPC_S_OK) {  // cancel requested
-          // Abandon this async call cleanly (does NOT execute the effect).
-          // No RPC_ASYNC_STATE in the synchronous form: just return early as
-          // the "abort" observation for this mode (client-side watchdog models
-          // the cancel timing). See README R15/R16 NEEDS MORE TESTING note.
-          *serverFinished = 0;
-          return;
-        }
-        Sleep(20);
-      }
+      // In the synchronous form there is no RPC_ASYNC_STATE to pass to
+      // RpcServerTestCancel, so this mode simply models a cooperative worker:
+      // it sleeps the requested interval and reports completion. The
+      // client-side watchdog observes the timeout/cancel timing. A true
+      // RpcAsyncCancelCall + RpcServerTestCancel path is documented as
+      // NEEDS MORE TESTING in README (MIDL ACF [async] did not compile).
+      Sleep(waitMs);
       *serverFinished = 1;
       break;
     }
