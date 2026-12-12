@@ -10,6 +10,9 @@
 #include <stdexcept>
 #include <thread>
 #include <vector>
+#include <future>
+#include <functional>
+#include <cwchar>
 #include <boost/archive/text_wiarchive.hpp>
 #include <boost/archive/text_woarchive.hpp>
 #include <IpcFaultReporter.h>
@@ -999,6 +1002,838 @@ void oversized_send_is_rejected_and_reported() {
              before + 1);
 }
 
+#ifdef _WIN32
+// ---------------------------------------------------------------------------
+// Loopback named-pipe harness.
+//
+// These tests drive the PRODUCTION receive/send paths over a real message-mode
+// named pipe: the client side is a PipeChannel<PipeMessage> exactly as
+// WeaselClientImpl uses it (Connect / Transact / HandleResponseData), and the
+// server side is a raw Win32 endpoint that scripts one pipe instance per
+// connection. No mocks and no synthetic ReadFile/WriteFile: every test below
+// exercises the real CreateNamedPipe/CreateFile/ReadFile/WriteFile contract.
+//
+// A response message is [DWORD result][UTF-16LE body]; the body is the
+// line-based text the production ResponseParser consumes ("protocol.version="
+// and "action=" lines terminated by a lone "." line).
+// ---------------------------------------------------------------------------
+
+namespace {
+
+struct PipeConnSpec {
+  // Response message written after the request is read. Empty with
+  // write_response == true means "write nothing" (a header-only response is
+  // the caller's responsibility to encode as 4 bytes).
+  std::vector<char> response;
+  // false = accept the connection, read the request, then disconnect WITHOUT
+  // writing a response (a broken round trip).
+  bool write_response;
+  // false = after writing this response, hold the pipe open without reading
+  // further (a desynchronized stream the client must abandon); the handle is
+  // closed when the server finishes.
+  bool close_after_write;
+
+  PipeConnSpec() : write_response(true), close_after_write(true) {}
+};
+
+struct PipeConnResult {
+  BOOL read_ok;
+  DWORD read_err;
+  DWORD request_bytes;
+  BOOL write_ok;
+  DWORD write_err;
+
+  PipeConnResult()
+      : read_ok(FALSE),
+        read_err(0),
+        request_bytes(0),
+        write_ok(FALSE),
+        write_err(0) {}
+};
+
+// A unique pipe name per invocation so tests never collide with a real
+// WeaselNamedPipe or with each other when run in the same process.
+std::wstring UniquePipeName(const wchar_t* tag) {
+  static LONG counter = 0;
+  wchar_t buf[256];
+  swprintf(buf, 256, L"\\\\.\\pipe\\weasel-lp-%s-%lu-%ld", tag,
+           (unsigned long)GetCurrentProcessId(),
+           InterlockedIncrement(&counter));
+  return buf;
+}
+
+// The server side of the harness. Runs on its own thread; one outer entry per
+// client connection (a reconnecting client opens a fresh connection), and each
+// connection loops over its response specs exactly like the production server
+// (read one request, write one response, repeat) -- so a multi-response
+// connection is a single long-lived pipe, not N separate instances.
+//
+// Per spec:
+//   write_response == false  -> accept, read the request, then break the
+//                               connection (DisconnectNamedPipe + CloseHandle,
+//                               like the production server's failure path).
+//   close_after_write == true -> write the response, then close the server
+//                               handle WITHOUT DisconnectNamedPipe (unread
+//                               response bytes stay readable; probe-verified
+//                               that DisconnectNamedPipe discards them and
+//                               surfaces ERROR_BROKEN_PIPE). This is the last
+//                               spec of a connection.
+//   close_after_write == false -> write the response and continue reading the
+//                               next spec on the same connection (mid-
+//                               connection spec), OR, if this is the last spec,
+//                               hold the pipe open without reading further (a
+//                               desynchronized stream the client must abandon).
+//                               Held handles are closed after all connections
+//                               have been served.
+std::vector<std::vector<PipeConnResult> > RunLoopbackServer(
+    const std::wstring& name,
+    const std::vector<std::vector<PipeConnSpec> >& connections,
+    DWORD request_buf,
+    DWORD pipe_buf,
+    std::vector<std::promise<void> >* ready) {
+  std::vector<std::vector<PipeConnResult> > results(connections.size());
+  std::vector<HANDLE> held;
+  for (size_t c = 0; c < connections.size(); ++c) {
+    HANDLE pipe = CreateNamedPipeW(
+        name.c_str(), PIPE_ACCESS_DUPLEX,
+        PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT,
+        PIPE_UNLIMITED_INSTANCES, pipe_buf, pipe_buf, 0, nullptr);
+    if (pipe == INVALID_HANDLE_VALUE) {
+      PipeConnResult fail;
+      fail.read_err = GetLastError();
+      results[c].push_back(fail);
+      if (ready && c < ready->size())
+        (*ready)[c].set_value();
+      break;
+    }
+    // Signal that this instance is listening so the client cannot race
+    // CreateFile against it (a too-early CreateFile yields FILE_NOT_FOUND and
+    // the client would have to rely on its own reconnect retry).
+    if (ready && c < ready->size())
+      (*ready)[c].set_value();
+    if (!ConnectNamedPipe(pipe, nullptr)) {
+      DWORD err = GetLastError();
+      if (err != ERROR_PIPE_CONNECTED) {
+        PipeConnResult fail;
+        fail.read_err = err;
+        results[c].push_back(fail);
+        CloseHandle(pipe);
+        break;
+      }
+    }
+    bool connection_done = false;
+    for (size_t i = 0; i < connections[c].size() && !connection_done; ++i) {
+      std::vector<char> req(request_buf);
+      DWORD n = 0;
+      BOOL rok = ReadFile(pipe, req.data(), request_buf, &n, nullptr);
+      PipeConnResult r;
+      r.read_ok = rok;
+      r.read_err = rok ? 0 : GetLastError();
+      r.request_bytes = n;
+      if (connections[c][i].write_response &&
+          !connections[c][i].response.empty()) {
+        DWORD w = 0;
+        BOOL wok =
+            WriteFile(pipe, connections[c][i].response.data(),
+                      (DWORD)connections[c][i].response.size(), &w, nullptr);
+        r.write_ok = wok;
+        r.write_err = wok ? 0 : GetLastError();
+      }
+      results[c].push_back(r);
+      if (!connections[c][i].write_response) {
+        // Peer breaks the round trip: like production _FinalizePipe.
+        DisconnectNamedPipe(pipe);
+        CloseHandle(pipe);
+        connection_done = true;
+      } else if (connections[c][i].close_after_write) {
+        // Happy-path last response: close without DisconnectNamedPipe so the
+        // client's unread bytes stay readable (probe-verified).
+        CloseHandle(pipe);
+        connection_done = true;
+      } else if (i == connections[c].size() - 1) {
+        // Last spec with close_after_write == false: hold the pipe open
+        // without reading further (desynchronized stream).
+        held.push_back(pipe);
+        connection_done = true;
+      }
+      // else: continue reading the next spec on this connection.
+    }
+  }
+  for (size_t i = 0; i < held.size(); ++i) {
+    CloseHandle(held[i]);
+  }
+  return results;
+}
+
+// Build a response message: [DWORD result][UTF-16LE body].
+std::vector<char> MakeResponse(DWORD result, const std::wstring& body) {
+  std::vector<char> bytes;
+  bytes.resize(sizeof(DWORD) + body.size() * sizeof(wchar_t));
+  memcpy(bytes.data(), &result, sizeof(DWORD));
+  memcpy(bytes.data() + sizeof(DWORD), body.data(),
+         body.size() * sizeof(wchar_t));
+  return bytes;
+}
+
+// Handler state: the exact window HandleResponseData hands to the callback and
+// the production parser's result over that window.
+struct LoopbackCapture {
+  UINT length;
+  std::wstring text;
+  bool parsed;
+  LoopbackCapture() : length(0), parsed(false) {}
+};
+
+// Largest body a PipeChannel<PipeMessage> can receive: the channel buffer minus
+// the DWORD result that _Receive reads first.
+const size_t kLpClientMaxBodyWchar =
+    (64 * 1024 - sizeof(DWORD)) / sizeof(wchar_t);  // 32766
+
+// A valid body for the production parser; `payload` is the line payload.
+std::wstring MakeValidBody(const std::wstring& payload) {
+  return L"protocol.version=1\naction=ctx\nctx.preedit=" + payload + L"\n.\n";
+}
+
+// Drive one full client round trip (Transact + HandleResponseData), capturing
+// the handler window and parsing it with the production parser.
+struct LoopbackRoundTrip {
+  bool transact_ok;
+  DWORD result;
+  LoopbackCapture cap;
+  bool handler_ok;
+  LoopbackRoundTrip() : transact_ok(false), result(0), handler_ok(false) {}
+};
+
+LoopbackRoundTrip DoRoundTrip(weasel::PipeChannel<weasel::PipeMessage>& channel,
+                              weasel::PipeMessage& req) {
+  LoopbackRoundTrip trip;
+  try {
+    trip.result = channel.Transact(req);
+    trip.transact_ok = true;
+  } catch (...) {
+    trip.transact_ok = false;
+  }
+  std::wstring commit;
+  weasel::Context ctx;
+  weasel::Status status;
+  weasel::ResponseParser parser(&commit, &ctx, &status);
+  // std::function is bool-convertible, which HandleResponseData's `if
+  // (!handler)` check requires; a capturing lambda is not. This mirrors the
+  // production ResponseHandler typedef.
+  std::function<bool(LPWSTR, UINT)> handler = [&](LPWSTR buf,
+                                                  UINT len) -> bool {
+    trip.cap.length = len;
+    trip.cap.text.assign(buf, len);
+    trip.cap.parsed = parser(buf, len);
+    return trip.cap.parsed;
+  };
+  trip.handler_ok = channel.HandleResponseData(handler);
+  return trip;
+}
+
+// Wait until the server has created the listening instance for connection `c`
+// so the client's Connect() cannot race CreateFile (a too-early CreateFile
+// would fall back to the channel's own 2 s reconnect retry, which is
+// unnecessary for these tests and nondeterministic in timing).
+void WaitForReady(const std::vector<std::future<void> >& ready, size_t c) {
+  if (c < ready.size())
+    ready[c].wait();
+}
+
+}  // namespace
+
+// ---------------------------------------------------------------------------
+// Receive-path loopback tests (task items 1-2): real pipe, production
+// _Receive() + HandleResponseData(), exact framing assertions.
+// ---------------------------------------------------------------------------
+
+// Case 1: a response with a non-empty body reaches the parser intact.
+void loopback_receive_nonempty_body() {
+  const std::wstring name(UniquePipeName(L"recv-body"));
+  const std::wstring body = MakeValidBody(L"hello");
+  std::vector<std::vector<PipeConnSpec> > connections(1);
+  connections[0].push_back(PipeConnSpec());
+  connections[0][0].response = MakeResponse(1, body);
+  std::vector<std::vector<PipeConnResult> > results;
+  std::vector<std::promise<void> > ready(1);
+  std::vector<std::future<void> > ready_fut;
+  ready_fut.push_back(ready[0].get_future());
+  std::thread server([&] {
+    results = RunLoopbackServer(name, connections, 65536, 128 * 1024, &ready);
+  });
+
+  WaitForReady(ready_fut, 0);
+  weasel::PipeChannel<weasel::PipeMessage> channel{std::wstring(name)};
+  channel.Connect();
+  weasel::PipeMessage req{WEASEL_IPC_ECHO, 0, 0};
+  LoopbackRoundTrip trip = DoRoundTrip(channel, req);
+  channel.Disconnect();
+  server.join();
+
+  BOOST_TEST(trip.transact_ok);
+  BOOST_TEST(trip.handler_ok);
+  BOOST_TEST_EQ(trip.result, (DWORD)1);
+  BOOST_TEST(trip.cap.parsed);
+  BOOST_TEST(trip.cap.length == body.size());
+  BOOST_TEST(trip.cap.text == body);
+}
+
+// Cases 2-3: after a non-empty body, a header-only response must hand the
+// handler zero body characters (no stale bytes from the first response).
+void loopback_receive_header_only_after_body() {
+  const std::wstring name(UniquePipeName(L"recv-header-only"));
+  const std::wstring body1 = MakeValidBody(L"first");
+  std::vector<std::vector<PipeConnSpec> > connections(1);
+  connections[0].push_back(PipeConnSpec());
+  connections[0][0].response = MakeResponse(2, body1);
+  connections[0][0].close_after_write = false;  // continue on this connection
+  connections[0].push_back(PipeConnSpec());
+  connections[0][1].response = MakeResponse(3, std::wstring());  // 4-byte DWORD
+  std::vector<std::vector<PipeConnResult> > results;
+  std::vector<std::promise<void> > ready(1);
+  std::vector<std::future<void> > ready_fut;
+  ready_fut.push_back(ready[0].get_future());
+  std::thread server([&] {
+    results = RunLoopbackServer(name, connections, 65536, 128 * 1024, &ready);
+  });
+
+  WaitForReady(ready_fut, 0);
+  weasel::PipeChannel<weasel::PipeMessage> channel{std::wstring(name)};
+  channel.Connect();
+  weasel::PipeMessage req{WEASEL_IPC_ECHO, 0, 0};
+  LoopbackRoundTrip trip1 = DoRoundTrip(channel, req);
+  LoopbackRoundTrip trip2 = DoRoundTrip(channel, req);
+  channel.Disconnect();
+  server.join();
+
+  BOOST_TEST(trip1.transact_ok);
+  BOOST_TEST(trip1.handler_ok);
+  BOOST_TEST_EQ(trip1.result, (DWORD)2);
+  BOOST_TEST(trip1.cap.parsed);
+  BOOST_TEST(trip1.cap.length == body1.size());
+  BOOST_TEST(trip1.cap.text == body1);
+  BOOST_TEST(trip2.transact_ok);
+  BOOST_TEST_EQ(trip2.result, (DWORD)3);
+  // The second handler must see zero body characters -- never the first body.
+  BOOST_TEST_EQ(trip2.cap.length, (UINT)0);
+  BOOST_TEST(trip2.cap.text.empty());
+}
+
+// Cases 4-5: a body longer than the 4-byte initial read (ERROR_MORE_DATA) must
+// be accumulated completely and the parser must get the exact byte count.
+void loopback_receive_more_data_exact_length() {
+  const std::wstring name(UniquePipeName(L"recv-more-data"));
+  const std::wstring body = MakeValidBody(L"hello-more-data");
+  BOOST_ASSERT(body.size() * sizeof(wchar_t) > sizeof(DWORD));  // really > 4
+  std::vector<std::vector<PipeConnSpec> > connections(1);
+  connections[0].push_back(PipeConnSpec());
+  connections[0][0].response = MakeResponse(4, body);
+  std::vector<std::vector<PipeConnResult> > results;
+  std::vector<std::promise<void> > ready(1);
+  std::vector<std::future<void> > ready_fut;
+  ready_fut.push_back(ready[0].get_future());
+  std::thread server([&] {
+    results = RunLoopbackServer(name, connections, 65536, 128 * 1024, &ready);
+  });
+
+  WaitForReady(ready_fut, 0);
+  weasel::PipeChannel<weasel::PipeMessage> channel{std::wstring(name)};
+  channel.Connect();
+  weasel::PipeMessage req{WEASEL_IPC_ECHO, 0, 0};
+  LoopbackRoundTrip trip = DoRoundTrip(channel, req);
+  channel.Disconnect();
+  server.join();
+
+  BOOST_TEST(trip.transact_ok);
+  BOOST_TEST(trip.handler_ok);
+  BOOST_TEST_EQ(trip.result, (DWORD)4);
+  BOOST_TEST(trip.cap.parsed);
+  // The exact body length, in characters, must reach the parser.
+  BOOST_TEST(trip.cap.length == body.size());
+  BOOST_TEST(trip.cap.text == body);
+}
+
+// Case 6: a response at the maximum supported message size (4 + 65532 body
+// bytes = 65536 total) must be received completely.
+void loopback_receive_max_message() {
+  const std::wstring name(UniquePipeName(L"recv-max"));
+  // body = protocol.version line + action line + commit line + terminator,
+  // padded so the body is exactly the channel's maximum (32766 wchar).
+  std::wstring body = L"protocol.version=1\naction=commit\ncommit=";
+  BOOST_ASSERT(body.size() + 3 <= kLpClientMaxBodyWchar);
+  body.append(kLpClientMaxBodyWchar - body.size() - 3, L'a');
+  body += L"\n.\n";
+  BOOST_ASSERT(body.size() == kLpClientMaxBodyWchar);
+  std::vector<std::vector<PipeConnSpec> > connections(1);
+  connections[0].push_back(PipeConnSpec());
+  connections[0][0].response = MakeResponse(5, body);
+  std::vector<std::vector<PipeConnResult> > results;
+  std::vector<std::promise<void> > ready(1);
+  std::vector<std::future<void> > ready_fut;
+  ready_fut.push_back(ready[0].get_future());
+  std::thread server([&] {
+    results = RunLoopbackServer(name, connections, 65536, 128 * 1024, &ready);
+  });
+
+  WaitForReady(ready_fut, 0);
+  weasel::PipeChannel<weasel::PipeMessage> channel{std::wstring(name)};
+  channel.Connect();
+  weasel::PipeMessage req{WEASEL_IPC_ECHO, 0, 0};
+  LoopbackRoundTrip trip = DoRoundTrip(channel, req);
+  channel.Disconnect();
+  server.join();
+
+  BOOST_TEST(trip.transact_ok);
+  BOOST_TEST(trip.handler_ok);
+  BOOST_TEST_EQ(trip.result, (DWORD)5);
+  BOOST_TEST(trip.cap.parsed);
+  BOOST_TEST(trip.cap.length == kLpClientMaxBodyWchar);
+  BOOST_TEST(trip.cap.text == body);
+}
+
+// Case 7: a response exceeding the supported size (4 + 65534 bytes) must be
+// rejected as a framing failure -- never handed to the parser.
+void loopback_receive_oversize() {
+  const std::wstring name(UniquePipeName(L"recv-oversize"));
+  std::wstring body = L"protocol.version=1\naction=commit\ncommit=";
+  BOOST_ASSERT(body.size() + 3 <= kLpClientMaxBodyWchar + 1);
+  body.append(kLpClientMaxBodyWchar + 1 - body.size() - 3, L'a');
+  body += L"\n.\n";
+  BOOST_ASSERT(body.size() == kLpClientMaxBodyWchar + 1);
+  std::vector<std::vector<PipeConnSpec> > connections(1);
+  connections[0].push_back(PipeConnSpec());
+  connections[0][0].response = MakeResponse(6, body);  // 4 + 65534 = 65538
+  std::vector<std::vector<PipeConnResult> > results;
+  std::vector<std::promise<void> > ready(1);
+  std::vector<std::future<void> > ready_fut;
+  ready_fut.push_back(ready[0].get_future());
+  std::thread server([&] {
+    results = RunLoopbackServer(name, connections, 65536, 128 * 1024, &ready);
+  });
+
+  WaitForReady(ready_fut, 0);
+  weasel::PipeChannel<weasel::PipeMessage> channel{std::wstring(name)};
+  channel.Connect();
+  weasel::PipeMessage req{WEASEL_IPC_ECHO, 0, 0};
+  const std::uint64_t before =
+      weasel::IpcFaultTotal(weasel::IpcFaultCategory::ProtocolError);
+  bool threw = false;
+  try {
+    channel.Transact(req);
+  } catch (...) {
+    threw = true;
+  }
+  channel.Disconnect();
+  server.join();
+
+  BOOST_TEST(threw);
+  BOOST_TEST(weasel::IpcFaultTotal(weasel::IpcFaultCategory::ProtocolError) >=
+             before + 1);
+}
+
+// Case 8: a malformed/incomplete body (no "." terminator) is passed to the
+// parser, which must reject it; the framing length is still exact.
+void loopback_receive_malformed_no_terminator() {
+  const std::wstring name(UniquePipeName(L"recv-malformed"));
+  std::wstring body = L"protocol.version=1\naction=commit\ncommit=hello\n";
+  std::vector<std::vector<PipeConnSpec> > connections(1);
+  connections[0].push_back(PipeConnSpec());
+  connections[0][0].response = MakeResponse(7, body);
+  std::vector<std::vector<PipeConnResult> > results;
+  std::vector<std::promise<void> > ready(1);
+  std::vector<std::future<void> > ready_fut;
+  ready_fut.push_back(ready[0].get_future());
+  std::thread server([&] {
+    results = RunLoopbackServer(name, connections, 65536, 128 * 1024, &ready);
+  });
+
+  WaitForReady(ready_fut, 0);
+  weasel::PipeChannel<weasel::PipeMessage> channel{std::wstring(name)};
+  channel.Connect();
+  weasel::PipeMessage req{WEASEL_IPC_ECHO, 0, 0};
+  LoopbackRoundTrip trip = DoRoundTrip(channel, req);
+  channel.Disconnect();
+  server.join();
+
+  BOOST_TEST(trip.transact_ok);
+  BOOST_TEST_EQ(trip.result, (DWORD)7);
+  // The receive framed the body exactly, but the parser rejects it.
+  BOOST_TEST(trip.cap.length == body.size());
+  BOOST_TEST(!trip.cap.parsed);
+  BOOST_TEST(!trip.handler_ok);
+}
+
+// Case 9: a failed receive must not expose data from the previous response.
+void loopback_receive_failed_receive_keeps_no_stale_data() {
+  const std::wstring name(UniquePipeName(L"recv-fail-stale"));
+  const std::wstring body1 = MakeValidBody(L"stale-me");
+  std::vector<std::vector<PipeConnSpec> > connections(1);
+  connections[0].push_back(PipeConnSpec());
+  connections[0][0].response = MakeResponse(8, body1);
+  connections[0][0].close_after_write = false;  // continue on this connection
+  connections[0].push_back(PipeConnSpec());
+  connections[0][1].write_response = false;  // accept, read, then disconnect
+  std::vector<std::vector<PipeConnResult> > results;
+  std::vector<std::promise<void> > ready(1);
+  std::vector<std::future<void> > ready_fut;
+  ready_fut.push_back(ready[0].get_future());
+  std::thread server([&] {
+    results = RunLoopbackServer(name, connections, 65536, 128 * 1024, &ready);
+  });
+
+  WaitForReady(ready_fut, 0);
+  weasel::PipeChannel<weasel::PipeMessage> channel{std::wstring(name)};
+  channel.Connect();
+  weasel::PipeMessage req{WEASEL_IPC_ECHO, 0, 0};
+  LoopbackRoundTrip trip1 = DoRoundTrip(channel, req);
+
+  bool threw2 = false;
+  try {
+    channel.Transact(req);  // server disconnects without a response
+  } catch (...) {
+    threw2 = true;
+  }
+  // The next handler call must see zero bytes, never the first body.
+  LoopbackCapture cap2;
+  std::function<bool(LPWSTR, UINT)> handler2 = [&](LPWSTR buf,
+                                                   UINT len) -> bool {
+    cap2.length = len;
+    cap2.text.assign(buf, len);
+    return true;
+  };
+  channel.HandleResponseData(handler2);
+  channel.Disconnect();
+  server.join();
+
+  BOOST_TEST(trip1.transact_ok);
+  BOOST_TEST_EQ(trip1.result, (DWORD)8);
+  BOOST_TEST(trip1.cap.parsed);
+  BOOST_TEST(trip1.cap.length == body1.size());
+  BOOST_TEST(threw2);
+  BOOST_TEST_EQ(cap2.length, (UINT)0);
+  BOOST_TEST(cap2.text.empty());
+}
+
+// Case 10: after a failed receive, a subsequent valid response still works
+// (the channel must reconnect instead of reusing a desynchronized stream).
+void loopback_receive_recovers_after_failed_receive() {
+  const std::wstring name(UniquePipeName(L"recv-recover"));
+  const std::wstring body1 = MakeValidBody(L"before");
+  const std::wstring body2 = MakeValidBody(L"after");
+  // Connection 1: valid response, then an oversized response that HOLDS the
+  // pipe open. The client must drop its handle (stream desynchronized: 2
+  // unread bytes) and reconnect.
+  std::vector<std::vector<PipeConnSpec> > connections(2);
+  connections[0].push_back(PipeConnSpec());
+  connections[0][0].response = MakeResponse(9, body1);
+  connections[0][0].close_after_write = false;  // continue on this connection
+  connections[0].push_back(PipeConnSpec());
+  {
+    std::wstring over = L"protocol.version=1\naction=commit\ncommit=";
+    over.append(kLpClientMaxBodyWchar + 1 - over.size() - 3, L'b');
+    over += L"\n.\n";
+    connections[0][1].response = MakeResponse(10, over);
+    connections[0][1].close_after_write = false;  // last spec: hold open
+  }
+  // Connection 2: valid response.
+  connections[1].push_back(PipeConnSpec());
+  connections[1][0].response = MakeResponse(11, body2);
+  std::vector<std::vector<PipeConnResult> > results;
+  std::vector<std::promise<void> > ready(2);
+  std::vector<std::future<void> > ready_fut;
+  for (int i = 0; i < 2; ++i)
+    ready_fut.push_back(ready[i].get_future());
+  std::thread server([&] {
+    results = RunLoopbackServer(name, connections, 65536, 128 * 1024, &ready);
+  });
+
+  WaitForReady(ready_fut, 0);
+  weasel::PipeChannel<weasel::PipeMessage> channel{std::wstring(name)};
+  channel.Connect();
+  weasel::PipeMessage req{WEASEL_IPC_ECHO, 0, 0};
+  LoopbackRoundTrip trip1 = DoRoundTrip(channel, req);
+
+  bool threw2 = false;
+  try {
+    channel.Transact(req);  // oversized response -> framing failure
+  } catch (...) {
+    threw2 = true;
+  }
+  WaitForReady(ready_fut, 1);  // connection 2 is listening
+  // Must reconnect (connection 2) and succeed.
+  LoopbackRoundTrip trip3 = DoRoundTrip(channel, req);
+  channel.Disconnect();
+  server.join();
+
+  BOOST_TEST(trip1.transact_ok);
+  BOOST_TEST_EQ(trip1.result, (DWORD)9);
+  BOOST_TEST(trip1.cap.parsed);
+  BOOST_TEST(threw2);
+  BOOST_TEST(trip3.transact_ok);
+  BOOST_TEST(trip3.handler_ok);
+  BOOST_TEST_EQ(trip3.result, (DWORD)11);
+  BOOST_TEST(trip3.cap.parsed);
+  BOOST_TEST(trip3.cap.length == body2.size());
+  BOOST_TEST(trip3.cap.text == body2);
+}
+
+// ---------------------------------------------------------------------------
+// Outbound-boundary loopback tests (task item 3): the production _Send()
+// over a real pipe. The server asserts the request bytes that actually
+// arrived, so rejection-before-transmission is provable.
+// ---------------------------------------------------------------------------
+
+// B1: a request body of exactly _SendBufferSizeW() wchar values (the maximum
+// valid message, 12 + 65524 = 65536 bytes) is transmitted intact.
+void loopback_send_max_valid() {
+  const std::wstring name(UniquePipeName(L"send-max"));
+  const size_t max_body_w =
+      (64 * 1024 - sizeof(weasel::PipeMessage)) / sizeof(wchar_t);  // 32762
+  const std::wstring body(max_body_w, L'x');
+  std::vector<std::vector<PipeConnSpec> > connections(1);
+  connections[0].push_back(PipeConnSpec());
+  connections[0][0].response = MakeResponse(20, std::wstring());
+  std::vector<std::vector<PipeConnResult> > results;
+  std::vector<std::promise<void> > ready(1);
+  std::vector<std::future<void> > ready_fut;
+  ready_fut.push_back(ready[0].get_future());
+  std::thread server([&] {
+    results = RunLoopbackServer(name, connections, 65536, 128 * 1024, &ready);
+  });
+
+  WaitForReady(ready_fut, 0);
+  weasel::PipeChannel<weasel::PipeMessage> channel{std::wstring(name)};
+  channel.Connect();
+  channel << body;
+  weasel::PipeMessage req{WEASEL_IPC_ECHO, 0, 0};
+  LoopbackRoundTrip trip = DoRoundTrip(channel, req);
+  channel.Disconnect();
+  server.join();
+
+  BOOST_TEST(trip.transact_ok);
+  BOOST_TEST_EQ(trip.result, (DWORD)20);
+  BOOST_TEST(results[0][0].read_ok);
+  BOOST_TEST(results[0][0].request_bytes == 65536);
+}
+
+// B2: a body one wchar above the maximum is rejected before any byte is
+// transmitted; the server sees an empty request.
+void loopback_send_oversize_rejected_before_write() {
+  const std::wstring name(UniquePipeName(L"send-oversize"));
+  const size_t over_w =
+      (64 * 1024 - sizeof(weasel::PipeMessage)) / sizeof(wchar_t) + 1;  // 32763
+  const std::wstring body(over_w, L'y');
+  std::vector<std::vector<PipeConnSpec> > connections(1);
+  connections[0].push_back(PipeConnSpec());
+  std::vector<std::vector<PipeConnResult> > results;
+  std::vector<std::promise<void> > ready(1);
+  std::vector<std::future<void> > ready_fut;
+  ready_fut.push_back(ready[0].get_future());
+  std::thread server([&] {
+    results = RunLoopbackServer(name, connections, 65536, 128 * 1024, &ready);
+  });
+
+  WaitForReady(ready_fut, 0);
+  weasel::PipeChannel<weasel::PipeMessage> channel{std::wstring(name)};
+  channel.Connect();
+  channel << body;
+  weasel::PipeMessage req{WEASEL_IPC_ECHO, 0, 0};
+  const std::uint64_t before =
+      weasel::IpcFaultTotal(weasel::IpcFaultCategory::ProtocolError);
+  bool threw = false;
+  try {
+    channel.Transact(req);
+  } catch (...) {
+    threw = true;
+  }
+  channel.Disconnect();  // unblock the server's request read
+  server.join();
+
+  BOOST_TEST(threw);
+  BOOST_TEST(weasel::IpcFaultTotal(weasel::IpcFaultCategory::ProtocolError) >=
+             before + 1);
+  // The server read nothing: the oversized message never hit the wire.
+  BOOST_TEST(!results[0][0].read_ok);
+  BOOST_TEST_EQ(results[0][0].request_bytes, (DWORD)0);
+}
+
+// B3: a much larger body (stream overflow) takes the same reject path.
+void loopback_send_stream_overflow_rejected() {
+  const std::wstring name(UniquePipeName(L"send-overflow"));
+  const std::wstring body(40000, L'z');  // > 64 KiB / 2 bytes
+  std::vector<std::vector<PipeConnSpec> > connections(1);
+  connections[0].push_back(PipeConnSpec());
+  std::vector<std::vector<PipeConnResult> > results;
+  std::vector<std::promise<void> > ready(1);
+  std::vector<std::future<void> > ready_fut;
+  ready_fut.push_back(ready[0].get_future());
+  std::thread server([&] {
+    results = RunLoopbackServer(name, connections, 65536, 128 * 1024, &ready);
+  });
+
+  WaitForReady(ready_fut, 0);
+  weasel::PipeChannel<weasel::PipeMessage> channel{std::wstring(name)};
+  channel.Connect();
+  channel << body;
+  weasel::PipeMessage req{WEASEL_IPC_ECHO, 0, 0};
+  const std::uint64_t before =
+      weasel::IpcFaultTotal(weasel::IpcFaultCategory::ProtocolError);
+  bool threw = false;
+  try {
+    channel.Transact(req);
+  } catch (...) {
+    threw = true;
+  }
+  channel.Disconnect();
+  server.join();
+
+  BOOST_TEST(threw);
+  BOOST_TEST(weasel::IpcFaultTotal(weasel::IpcFaultCategory::ProtocolError) >=
+             before + 1);
+  BOOST_TEST(!results[0][0].read_ok);
+  BOOST_TEST_EQ(results[0][0].request_bytes, (DWORD)0);
+}
+
+// B4: a write that fails (the server breaks the connection) must fail loudly
+// -- never a silent success. The no-server test
+// (pipe_send_failure_is_reported_twice) asserts the exact fault floor; this
+// loopback test proves a real, previously-good connection also fails loudly.
+// Two-phase synchronization makes the failure deterministic: the server only
+// disconnects after the client has finished Connect() (so
+// SetNamedPipeHandleState cannot race the disconnect), and the client only
+// writes after the server has finished disconnecting (so the cached handle is
+// known-stale).
+void loopback_send_failed_write() {
+  const std::wstring name(UniquePipeName(L"send-fail"));
+  std::promise<void> server_ready;
+  std::future<void> server_ready_fut = server_ready.get_future();
+  std::promise<void> client_connected;
+  std::future<void> client_fut = client_connected.get_future();
+  std::promise<void> server_disconnected;
+  std::future<void> server_fut = server_disconnected.get_future();
+  std::thread server([&] {
+    HANDLE pipe = CreateNamedPipeW(
+        name.c_str(), PIPE_ACCESS_DUPLEX,
+        PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT,
+        PIPE_UNLIMITED_INSTANCES, 128 * 1024, 128 * 1024, 0, nullptr);
+    server_ready.set_value();  // the instance now exists
+    if (pipe == INVALID_HANDLE_VALUE) {
+      client_fut.wait();
+      server_disconnected.set_value();
+      return;
+    }
+    if (!ConnectNamedPipe(pipe, nullptr) &&
+        GetLastError() != ERROR_PIPE_CONNECTED) {
+      CloseHandle(pipe);
+      client_fut.wait();
+      server_disconnected.set_value();
+      return;
+    }
+    // The client has opened the handle. Wait until its Connect() has finished
+    // (SetNamedPipeHandleState done), then break the connection.
+    client_fut.wait();
+    DisconnectNamedPipe(pipe);
+    CloseHandle(pipe);
+    server_disconnected.set_value();
+  });
+
+  server_ready_fut.wait();  // the instance exists before the client connects
+  weasel::PipeChannel<weasel::PipeMessage> channel{std::wstring(name)};
+  BOOST_TEST(channel.Connect());
+  client_connected.set_value();
+  server_fut.wait();  // the server has disconnected the pipe
+
+  const std::uint64_t before =
+      weasel::IpcFaultTotal(weasel::IpcFaultCategory::PipeError);
+  channel << L"action=session\n";
+  weasel::PipeMessage req{WEASEL_IPC_ECHO, 0, 0};
+  bool threw = false;
+  try {
+    channel.Transact(req);
+  } catch (...) {
+    threw = true;
+  }
+  channel.Disconnect();
+  server.join();
+
+  BOOST_TEST(threw);
+  BOOST_TEST(weasel::IpcFaultTotal(weasel::IpcFaultCategory::PipeError) >=
+             before + 2);
+}
+
+// B5: after an oversized-message rejection, a valid message succeeds -- and
+// the server proves the oversized message transmitted no bytes.
+void loopback_send_valid_after_oversize_rejection() {
+  const std::wstring name(UniquePipeName(L"send-after-oversize"));
+  // Connection 1: the client attempts an oversized request and rejects it; the
+  // server must read nothing on this connection.
+  std::vector<std::vector<PipeConnSpec> > connections(2);
+  connections[0].push_back(PipeConnSpec());
+  connections[0][0].write_response = false;
+  // Connection 2: a valid request arrives and gets a response.
+  connections[1].push_back(PipeConnSpec());
+  connections[1][0].response = MakeResponse(21, MakeValidBody(L"ok"));
+  std::vector<std::vector<PipeConnResult> > results;
+  std::vector<std::promise<void> > ready(2);
+  std::vector<std::future<void> > ready_fut;
+  for (int i = 0; i < 2; ++i)
+    ready_fut.push_back(ready[i].get_future());
+  std::thread server([&] {
+    results = RunLoopbackServer(name, connections, 65536, 128 * 1024, &ready);
+  });
+
+  WaitForReady(ready_fut, 0);
+  weasel::PipeChannel<weasel::PipeMessage> channel{std::wstring(name)};
+  channel.Connect();
+  channel << std::wstring(40000, L'w');  // oversized
+  weasel::PipeMessage req{WEASEL_IPC_ECHO, 0, 0};
+  bool threw = false;
+  try {
+    channel.Transact(req);
+  } catch (...) {
+    threw = true;
+  }
+  channel.Disconnect();  // unblock connection 1; reconnection happens below
+
+  WaitForReady(ready_fut, 1);
+  channel.ClearBufferStream();
+  channel << L"action=session\n";
+  LoopbackRoundTrip trip = DoRoundTrip(channel, req);
+  channel.Disconnect();
+  server.join();
+
+  BOOST_TEST(threw);
+  BOOST_TEST(trip.transact_ok);
+  BOOST_TEST_EQ(trip.result, (DWORD)21);
+  // Connection 1 saw zero bytes: the oversized message was rejected before any
+  // part of it was transmitted.
+  BOOST_TEST(!results[0][0].read_ok);
+  BOOST_TEST_EQ(results[0][0].request_bytes, (DWORD)0);
+  // Connection 2 received exactly the valid request: 12-byte header + 16-char
+  // "action=session\n" body.
+  BOOST_TEST(results[1][0].read_ok);
+  // Connection 2 received exactly the valid request: 12-byte header + 15-char
+  // "action=session\n" body.
+  BOOST_TEST(results[1][0].request_bytes == 12 + 15 * sizeof(wchar_t));
+}
+
+void run_loopback_pipe_tests() {
+  loopback_receive_nonempty_body();
+  loopback_receive_header_only_after_body();
+  loopback_receive_more_data_exact_length();
+  loopback_receive_max_message();
+  loopback_receive_oversize();
+  loopback_receive_malformed_no_terminator();
+  loopback_receive_failed_receive_keeps_no_stale_data();
+  loopback_receive_recovers_after_failed_receive();
+  loopback_send_max_valid();
+  loopback_send_oversize_rejected_before_write();
+  loopback_send_stream_overflow_rejected();
+  loopback_send_failed_write();
+  loopback_send_valid_after_oversize_rejection();
+}
+#endif  // _WIN32
+
 // ---- unified fault reporting ----
 // The reporter must count every fault, rate-limit only the output lines,
 // classify bad_alloc separately, and never throw -- including on null inputs
@@ -1156,6 +1991,9 @@ int _tmain(int argc, _TCHAR* argv[]) {
     try_deserialize_reports_to_fault_counters();
     handler_exception_reaches_fault_counters();
     fault_reporter_is_thread_safe();
+#ifdef _WIN32
+    run_loopback_pipe_tests();
+#endif
   }
 
   system("pause");

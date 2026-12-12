@@ -1,11 +1,17 @@
 # Weasel IPC comparative audit
 
-Date: 2026-12-07.
+Date: 2026-12-12.
 
 Baseline inspected: branch `fix/ipc-evidence-hardening` at HEAD
 `daec576eca24fdd6553f155384a4e0131bc59309`, working tree clean except the
 pre-existing untracked `.tmp/` directory. No source code was modified before
 this audit was written.
+
+This revision adds the runtime-boundary verification work (loopback named-pipe
+tests + receive-framing tightening + retry/idempotency classification) on top of
+the earlier audit. Source changes made by this revision are described in
+section 6. Section 4's comparison rows are unchanged in substance; the framing
+and oversize defects (A, B, C) are now fixed and verified against a real pipe.
 
 Cross-reference: `docs/ipc-reference-implementations.md` (Mozc, MSIME-Windows,
 Fcitx 5, and IBus source evidence complete).
@@ -211,3 +217,115 @@ citations are given there for every cell below.
   current-message body must remain parseable. Header-only responses will no
   longer expose stale bytes.
 - No source changes have been made as of this audit document.
+
+---
+
+## 6. Receive-framing tightening and retry/idempotency classification (this revision)
+
+### 6.1 What changed in `_Receive()` (WeaselIPC/PipeChannel.cpp)
+
+The receive path now enforces the Windows message-mode named-pipe contract
+explicitly and never leaves a dead handle cached:
+
+- A first `ReadFile()` that fails with anything other than `ERROR_MORE_DATA`
+  is a transport failure (e.g. the peer broke the pipe). The cached client
+  handle is dropped so the next operation reconnects; the transport error is
+  rethrown unchanged, without claiming it was an oversize message.
+- When `ERROR_MORE_DATA` occurs, the message is longer than the 4-byte DWORD
+  header. The contract is that an undersized buffer is filled completely, so
+  the header must be whole; an explicit `lread == rec_len` check refuses a
+  partial header rather than interpreting it as a result.
+- The remainder is read into the body buffer. A second `ERROR_MORE_DATA`
+  reports `ProtocolError` "response body exceeded the pipe buffer"; any other
+  second-read failure (broken pipe mid-response) is reported as a transport
+  failure, not an oversize claim, and propagates unchanged.
+- On every failure the cached client handle for the current thread is
+  invalidated (`_InvalidateAfterReceiveFailure`), so leftover bytes of a
+  rejected message can never be read as a fresh response. Server threads pass
+  their own per-connection handle and are unaffected (`_ProcessPipeThread`
+  finalizes them itself).
+- `received_bytes` is reset at entry and set only from a successful second
+  read, so it always describes the current message. Header-only responses
+  (first read succeeds with `lread == rec_len`) leave `received_bytes == 0`.
+
+These checks were added only where the Windows Named Pipe contract and the
+loopback tests justify them (see `docs/ipc-hardening-test-matrix.md` C1-C10 and
+B1-B5 for the cases that are now executed against a real pipe). No change was
+made to `_Send()`'s retry behavior or to `_Reconnect()`.
+
+### 6.2 Can a retried write duplicate a non-idempotent request?
+
+`_Send()` (include/PipeChannel.h:218-241) retries the write once after a
+reconnect when `_WritePipe` throws. Whether that can duplicate a request
+depends on whether the first `WriteFile` delivered a complete message before
+failing. For a **blocking message-mode** named pipe (the type this channel
+uses: `PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT`), the pipe is
+message-atomic: `WriteFile` either delivers the whole logical message (returns
+TRUE with `lwritten == s`) or delivers none of it (returns FALSE). A partial
+message is never left in the pipe. This was verified empirically against a real
+pipe (see below).
+
+Therefore: when `_WritePipe` throws, **no complete request message reached the
+server**. The retry on a fresh connection sends the request exactly once; it
+cannot be a duplicate of a request the server already executed. There is no
+"delivery outcome ambiguous" case for blocking message-mode writes.
+
+### 6.3 Command idempotency classification
+
+The table below classifies every command by what the server does when it is
+dispatched, and by whether the client could observe a difference if a request
+were delivered twice. It informs whether a future recovery module may replay a
+command after a transport failure; the retry semantics above already make a
+single retry safe, and no behavior is changed by this revision.
+
+| Command | Server effect (`WeaselServerImpl.cpp` / `RimeWithWeasel.cpp`) | Class | Why |
+|---|---|---|---|
+| ECHO | `FindSession(lParam)` — read-only | Idempotent | Returns the session if found; no state change. |
+| START_SESSION | `AddSession` — always calls `rime_api->create_session()` | **Non-idempotent** | A duplicate creates a second Rime session and leaks the first (`RimeWithWeasel.cpp:168-217`). |
+| END_SESSION | `RemoveSession` — `destroy_session` + erase | Idempotent | A duplicate on an already-destroyed session is a no-op (map entry already erased). |
+| PROCESS_KEY_EVENT | `ProcessKeyEvent` — mutates Rime session state | **Non-idempotent** | Replaying a key event produces a second key press (composition changes). |
+| SHUTDOWN_SERVER | `Stop()` — posts `WM_QUIT` | Idempotent | Second stop on an already-stopping server is a no-op. |
+| FOCUS_IN | `FocusIn(wParam, lParam)` — sets focus state | Idempotent | Sets state to a value; re-setting is idempotent. |
+| FOCUS_OUT | `FocusOut` — clears focus state | Idempotent | Same. |
+| UPDATE_INPUT_POS | `UpdateInputPosition` — sets position | Idempotent | Same. |
+| START_MAINTENANCE | `StartMaintenance()` — sets maintenance flag | Idempotent | Sets a flag; re-setting is idempotent. |
+| END_MAINTENANCE | `EndMaintenance()` — clears maintenance flag | Idempotent | Same. |
+| COMMIT_COMPOSITION | `CommitComposition` — commits the composition | **Non-idempotent** | Committing twice produces a second commit of the (now empty) composition. |
+| CLEAR_COMPOSITION | `ClearComposition` — clears the composition | Idempotent | Clearing an already-empty composition is a no-op. |
+| TRAY_COMMAND | `OnCommand` — executes a menu action | **Non-idempotent** | Menu actions (enable/disable, options) toggle or dispatch; a duplicate repeats the action. |
+| SELECT_CANDIDATE_ON_CURRENT_PAGE | `SelectCandidateOnCurrentPage(index, ...)` | **Non-idempotent** | Selecting a candidate again commits/selects a second time. |
+| HIGHLIGHT_CANDIDATE_ON_CURRENT_PAGE | `HighlightCandidateOnCurrentPage(index, ...)` | **Non-idempotent** | Highlights a candidate; a duplicate re-highlights. |
+| CHANGE_PAGE | `ChangePage(backward, ...)` | **Non-idempotent** | Turning the page twice advances two pages. |
+
+Safe-to-retry-on-transport-failure: every command, provided the retry happens
+only when `WriteFile` is known to have delivered nothing (the blocking
+message-mode contract, verified empirically). No command should be replayed
+blindly after a state-changing failure without a request-id/deduplication
+mechanism — there is no such mechanism, and none is added by this revision.
+No command is classified "delivery outcome ambiguous": for blocking
+message-mode writes a failed `WriteFile` implies no delivery.
+
+### 6.4 Empirical verification of the contract assumptions
+
+All framing and boundary assumptions in 6.1-6.3 were verified against a real
+message-mode named pipe with a standalone probe (not part of the repository
+build), run on the Windows host:
+
+- A 65536-byte request is written and read intact (`WriteFile` ok, `lwritten=65536`).
+- A 65537-byte response: the client's first 4-byte read returns `ERROR_MORE_DATA`
+  with `lread=4` (header whole); the second 65532-byte read also returns
+  `ERROR_MORE_DATA` (2 bytes over) → oversize. A 65536-byte response: first read
+  `ERROR_MORE_DATA` (header whole), second read succeeds with `lread=65532`.
+- A 0-byte and a 2-byte message: the first 4-byte read succeeds with
+  `lread=0`/`lread=2` (header partial) → correctly refused.
+- After the server writes a response and closes the handle without
+  `DisconnectNamedPipe`, the client reads all buffered bytes; with
+  `DisconnectNamedPipe`, the client gets `ERROR_BROKEN_PIPE` (unread data
+  discarded). The loopback server therefore mirrors production (which never
+  disconnects the happy path) by closing without `DisconnectNamedPipe`.
+- After the server disconnects, the client's `WriteFile` fails with
+  `ERROR_BROKEN_PIPE` (233), `lwritten=0` — no partial write with an error,
+  confirming message atomicity.
+
+The same receive logic was then exercised through the new loopback tests
+(docs/ipc-hardening-test-matrix.md C1-C10, B1-B5) in CI.

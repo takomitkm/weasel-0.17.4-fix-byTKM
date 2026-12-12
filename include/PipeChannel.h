@@ -42,6 +42,12 @@ class PipeChannelBase {
   size_t _WritePipe(HANDLE p, size_t s, char* b);
   void _FinalizePipe(HANDLE& p);
   void _Receive(HANDLE pipe, LPVOID msg, size_t rec_len);
+  // A receive that failed part-way left the stream desynchronized (bytes of a
+  // rejected message remain, or the peer broke the pipe). Drop the cached
+  // client handle for this thread so the next operation reconnects instead of
+  // reading leftover bytes as a fresh response. Server threads pass their own
+  // per-connection handle and finalize it themselves; this no-ops for them.
+  void _InvalidateAfterReceiveFailure(HANDLE pipe);
   /* Try to get a connection from client */
   HANDLE _ConnectServerPipe(std::wstring& pn);
   inline bool _Invalid(HANDLE p) const { return p == INVALID_HANDLE_VALUE; }

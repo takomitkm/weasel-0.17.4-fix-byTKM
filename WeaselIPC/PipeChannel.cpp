@@ -115,17 +115,47 @@ void PipeChannelBase::_Receive(HANDLE pipe, LPVOID msg, size_t rec_len) {
 
   BOOL success = ::ReadFile(pipe, msg, (DWORD)rec_len, &lread, NULL);
   if (!success) {
-    _ThrowIfNot(ERROR_MORE_DATA);
+    DWORD err = ::GetLastError();
+    if (err != ERROR_MORE_DATA) {
+      // A transport failure (e.g. the peer broke the pipe) is not a framing
+      // claim: the stream is dead, so drop the cached handle and rethrow the
+      // transport error unchanged.
+      _InvalidateAfterReceiveFailure(pipe);
+      ::SetLastError(err);
+      _ThrowLastError;
+    }
 
-    // The first read consumed part of the logical message into msg (which may
-    // be only the 4-byte result). Read the remainder into the body buffer.
+    // The message is longer than the header we asked for. The Windows message-
+    // mode contract is that a buffer that is too small is filled completely and
+    // the read fails with ERROR_MORE_DATA, so the DWORD header must be whole.
+    // If it is not, the header bytes we hold are partial and must not be
+    // interpreted as a result.
+    if (lread != rec_len) {
+      ReportIpcFault(IpcFaultCategory::ProtocolError, "PipeChannel::_Receive",
+                     "partial response header on ERROR_MORE_DATA");
+      _InvalidateAfterReceiveFailure(pipe);
+      ::SetLastError(ERROR_INVALID_DATA);
+      _ThrowLastError;
+    }
+
+    // The header is whole. Read the remainder into the body buffer. A
+    // successful message-mode read consumes exactly the remaining message
+    // bytes, so `lread` is the exact body length.
     success = ::ReadFile(pipe, ctx->buffer.get(), (DWORD)(buff_size - rec_len),
                          &lread, NULL);
     if (!success) {
-      // A message larger than the channel buffer is a framing failure, not a
-      // partial response to hand to the parser.
-      ReportIpcFault(IpcFaultCategory::ProtocolError, "PipeChannel::_Receive",
-                     "response body exceeded the pipe buffer");
+      DWORD err = ::GetLastError();
+      if (err == ERROR_MORE_DATA) {
+        // The body is still larger than the buffer: the message exceeds the
+        // channel's supported size. That is a framing failure, not a partial
+        // response to hand to the parser.
+        ReportIpcFault(IpcFaultCategory::ProtocolError, "PipeChannel::_Receive",
+                       "response body exceeded the pipe buffer");
+      }
+      // Any other error is a transport failure (e.g. the peer broke the pipe
+      // mid-response), not an oversize claim. It propagates unchanged.
+      _InvalidateAfterReceiveFailure(pipe);
+      ::SetLastError(err);
       _ThrowLastError;
     }
     ctx->received_bytes = lread;
@@ -134,10 +164,23 @@ void PipeChannelBase::_Receive(HANDLE pipe, LPVOID msg, size_t rec_len) {
     // DWORD result; do not interpret uninitialized/partial bytes.
     ReportIpcFault(IpcFaultCategory::ProtocolError, "PipeChannel::_Receive",
                    "partial response header");
+    _InvalidateAfterReceiveFailure(pipe);
     ::SetLastError(ERROR_INVALID_DATA);
     _ThrowLastError;
   }
   ctx->has_body = false;
+}
+
+void PipeChannelBase::_InvalidateAfterReceiveFailure(HANDLE pipe) {
+  // The stream is desynchronized: at least one message was partially consumed
+  // (or the peer broke it), so any leftover bytes belong to a message we
+  // rejected. The cached handle for this thread must not be reused. Only
+  // invalidate when the handle is the one this thread cached -- server threads
+  // pass their own per-connection handle and _ProcessPipeThread finalizes it.
+  HANDLE* phandle = _GetPipeHandle();
+  if (*phandle == pipe) {
+    _FinalizePipe(*phandle);
+  }
 }
 
 HANDLE PipeChannelBase::_ConnectServerPipe(std::wstring& pn) {
