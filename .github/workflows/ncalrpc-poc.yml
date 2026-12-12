@@ -268,8 +268,8 @@ jobs:
           | Standard-user same-user chain R1-R20 | run AS User A (USERA_PASSED/FAILED) |
           | Cross-user access control R14 | R14-CROSS-USER line |
           | Identity (account!=executable) | ID observation |
-          | Production Weasel build | PROD_REGRESSION=PASS |
-          | Named Pipe IPC regression | ipc-regression.log |
+          | Production Weasel build | see ci.yml on same commit (not re-run here) |
+          | Named Pipe IPC regression | see ci.yml (TestResponseParser) on same commit |
 
           Details are in the step logs. No artifacts uploaded by design (this is
           an experiment; binaries are built in-runner, not committed).
