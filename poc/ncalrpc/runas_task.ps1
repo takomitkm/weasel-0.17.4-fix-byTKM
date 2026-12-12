@@ -28,12 +28,18 @@ $cred = New-Object System.Management.Automation.PSCredential($User, $sp)
 
 $exitFile = "$OutFile.exit"
 Remove-Item $exitFile -ErrorAction SilentlyContinue
-# cmd /c <exe args> > out 2>&1 & echo %ERRORLEVEL% > exitfile
-$cmdLine = '/c ""{0}" {1} > "{2}" 2>&1 & echo %ERRORLEVEL% > "{3}""' -f `
-    $Exe, $Arguments, $OutFile, $exitFile
+Remove-Item $OutFile -ErrorAction SilentlyContinue
+# Use a wrapper .cmd (written with CRLF) so no nested cmd-quote ambiguity:
+# the child's stdout/stderr go to $OutFile, its exit code to $OutFile.exit.
+$wrapper = Join-Path $WorkDir ("runas-" + [guid]::NewGuid().ToString("N").Substring(0,8) + ".cmd")
+$lines = @(
+  '@echo off',
+  'call "' + $Exe + '" ' + $Arguments + ' > "' + $OutFile + '" 2>&1',
+  'echo %ERRORLEVEL% > "' + $exitFile + '"'
+)
+[System.IO.File]::WriteAllText($wrapper, ($lines -join "`r`n") + "`r`n", [System.Text.Encoding]::ASCII)
 
-$p = Start-Process -FilePath "$env:SystemRoot\System32\cmd.exe" `
-                   -ArgumentList $cmdLine `
+$p = Start-Process -FilePath $wrapper `
                    -WorkingDirectory $WorkDir `
                    -Credential $cred `
                    -WindowStyle Hidden `
@@ -53,9 +59,11 @@ while ((Get-Date) -lt $deadline) {
 }
 if ($null -eq $exitCode) {
     try { $p.Kill($true) } catch {}
+    Remove-Item $wrapper -ErrorAction SilentlyContinue
     Write-Host "RUNAS_EXIT=9002`nRUNAS_DONE"
     throw "process as $User did not finish within ${TimeoutSec}s"
 }
+Remove-Item $wrapper -ErrorAction SilentlyContinue
 Write-Host "RUNAS_EXIT=$exitCode"
 Write-Host "RUNAS_DONE"
 exit $exitCode
