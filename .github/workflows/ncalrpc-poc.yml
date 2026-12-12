@@ -137,7 +137,7 @@ jobs:
           # elevated / admin.
           pwsh -NoProfile -File poc/ncalrpc/runas_task.ps1 `
             -User $env:UserA -Password $env:PW `
-            -Exe "$d\tests_poc.exe" -Arguments "--assert-standard --out `"$d\tests.out`"" `
+            -Exe "$d\tests_poc.exe" -Arguments "--assert-standard" `
             -WorkDir $d -OutFile "$d\tests.out" -TimeoutSec 600
           Write-Host "---- tests_poc output (User A) ----"
           Get-Content "$d\tests.out"
