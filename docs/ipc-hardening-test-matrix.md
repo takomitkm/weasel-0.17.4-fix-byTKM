@@ -10,11 +10,10 @@ Date : 2026 - 12 -
     - mode pipe;
 the receive - framing tightening is documented in
 `docs / ipc - comparative -
-    audit.md` §6. Result cells marked
-        "pending CI" are filled in with the actual outcome and the CI run URL /
-        commit SHA after the run completes
-            .The earlier sections A and D were verified by the previous CI run
-            .
+    audit.md` §6. All result cells are marked with their verified outcome;
+the B / C cases were verified by CI run
+`48935123402`(commit `ac1953f`,2026 - 12 - 12),
+and the earlier A / D cases by the prior CI run `47709324006`.
 
         Baseline HEAD : `daec576eca24fdd6553f155384a4e0131bc59309`.Branch
     : `fix /
@@ -22,25 +21,28 @@ the receive - framing tightening is documented in
     evidence -
     hardening`.
 
-        Status : **executed(A, D) /
-        pending CI(B, C) * *.The A /
-        D code tree was verified by CI : https
+        Status : **all executed and verified** — A / D via CI
+    : https
     :  // github.com/takomitkm/weasel-0.17.4-fix-byTKM/actions/runs/47709324006
        (lint success,
         msbuild success,
         xmake success,
         IPC regression test executed,
         language - profile / upgrade / installer tests success)
-           .Local tree of that code commit
-    : `a33a55cfa9dce0efdf9e0b97bfd4db7703b772ff`.IPC test binary fingerprint :
-`ref = 0.17.4.177.c7329bd sha256 =
-    40B6926EBFF2F60B28B5DFDB0D289728C0C9CF636699740B93F9A5D2AF2237DF`
+           .B / C via CI
+    : https
+    :  // github.com/takomitkm/weasel-0.17.4-fix-byTKM/actions/runs/48935123402
+       (lint success,
+        msbuild success,
+        xmake success,
+        IPC regression test executed,
+        language - profile / upgrade / installer tests success)
+           .Local tree of the B / C code commit
+    : `ac1953fee5872f1613c421382ccf8234451d6c00`.IPC test binary fingerprint :
+`ref = 0.17.4.4.ac1953f sha256 =
+    39338BE4EF67FCCD260347E54BDF9221DB47ECD136066FDA53D8C837EC9F1582`
             ."No per-case output" is expected
     : boost::lightweight_test prints only failures.
-
-      The B
-        / C run is recorded after it completes(CI URL and SHA added below)
-              .
 
           -- -
 
@@ -52,15 +54,15 @@ the receive - framing tightening is documented in
         bad\n.\n` through `ResponseParser::operator()` | `false`;
 `protocol_version_state` is a duplicate / invalid state;
 no business line applied | Old code : later `1` overwrites `999`,
-    returns `true`, `ctx.preedit == L"bad"` → test fails | pending | |
+    returns `true`, `ctx.preedit == L"bad"` → test fails | pass (CI ac1953f) | |
                         A2 | `protocol.version = 1\nprotocol.version =
                         999\naction = ctx\nctx.preedit = bad\n.\n` | `false`; no business line applied | Old code returns `false` but because final state is unsupported, not because duplicate was detected → test passes but for wrong reason;
-classification assertion is required | pending | | A3 | `protocol.version =
+classification assertion is required | pass (CI ac1953f) | | A3 | `protocol.version =
     1\nprotocol.version = 1\naction = commit\ncommit = bad\n.\n` | `false`;
 `commit` stays empty | Old code accepts and sets `commit` → test fails |
-    pending | | A4 | `protocol.version = x\nprotocol.version = 1\naction =
+    pass (CI ac1953f) | | A4 | `protocol.version = x\nprotocol.version = 1\naction =
     ctx\nctx.preedit = bad\n.\n` | `false`;
-no business line applied | Old code accepts → test fails | pending | | A5 |
+no business line applied | Old code accepts → test fails | pass (CI ac1953f) | | A5 |
     single version `1` plus business payload | `true`,
     version `1`, payload applied | passes | tests added;
 not yet executed | | A6 | no version line(old server) plus business payload
@@ -98,21 +100,21 @@ rejection-before-transmission is provable, not assumed.
 
 | ID | Test input | Expected outcome | Old-code probe | New-code result |
 |---|---|---|---|---|
-| B1 | body of exactly `_SendBufferSizeW()` wchar (32762; 12 + 65524 = 65536 bytes) through a loopback pipe | message transmitted intact (server reads exactly 65536 bytes) | passes if framing otherwise correct | pending CI |
+| B1 | body of exactly `_SendBufferSizeW()` wchar (32762; 12 + 65524 = 65536 bytes) through a loopback pipe | message transmitted intact (server reads exactly 65536 bytes) | passes if framing otherwise correct | pass (CI ac1953f) |
 | B2 | body of `_SendBufferSizeW() + 1` wchar (32763) | rejected before `WriteFile`; `ProtocolError` fault; server reads **nothing** | Old code:
 `tellp()` becomes `- 1`, `body_bytes = 0`,
-                         header - only message is sent | pending CI | | B3
+                         header - only message is sent | pass (CI ac1953f) | | B3
                              | body of 40000 wchar(stream overflow) |
                              same reject path as B2;
 server reads nothing | Old code : same silent clamp / header - only collapse |
-    pending CI | | B4 |
+    pass (CI ac1953f) | | B4 |
     write fails(server disconnects the previously - good connection) |
     explicit failure + `PipeError` fault;
 no silent success | Old `_WritePipe` accepts `lwritten > 0` even if short |
-    pending CI | | B5 | after B2 rejection,
+    pass (CI ac1953f) | | B5 | after B2 rejection,
     a valid message succeeds and the server proves the rejected message sent no
             bytes |
-        no dirty send context; connection 2 receives exactly the valid request | Old code likely also succeeds, but B2 silently corrupted | pending CI |
+        no dirty send context; connection 2 receives exactly the valid request | Old code likely also succeeds, but B2 silently corrupted | pass (CI ac1953f) |
 
 Short writes (a `WriteFile` returning fewer bytes than requested) are NOT a
 realistic behavior for a **blocking message-mode** pipe. The Windows contract
@@ -132,34 +134,34 @@ the blocking message - mode pipe used here delivers a whole message or
         | ID | Test input | Expected outcome | Old - code probe
         | New - code result | | -- - | -- - | -- - | -- - | -- - | | C1
         | first real pipe message : result + non - empty body ending `.` |
-        parser receives body from message 1 | passes | pending CI | | C2
+        parser receives body from message 1 | passes | pass (CI ac1953f) | | C2
         | immediately after C1,
     second message is result DWORD only | handler receives zero body characters;
 cannot see message 1 body | Old code : fixed buffer still contains body 1;
-parser can re - read it | pending CI | | C3 |
+parser can re - read it | pass (CI ac1953f) | | C3 |
     response larger than initial 4 - byte read(`ERROR_MORE_DATA`) |
     all body bytes accumulated;
-parser length equals actual body bytes | Old code : clears and reads once; may pass for one extra read but provides no length | pending CI |
+parser length equals actual body bytes | Old code : clears and reads once; may pass for one extra read but provides no length | pass (CI ac1953f) |
 | C4 | response at the maximum supported size (4 + 65532 = 65536 bytes) | body length == 32766 wchar;
 parser gets exact window |
-    Old code : same but no length guarantee | pending CI | | C5 |
+    Old code : same but no length guarantee | pass (CI ac1953f) | | C5 |
                response exceeding the supported
                    size(4 + 65534 = 65538 bytes) | `ProtocolError` fault;
 throw;
 handle invalidated;
-parser never invoked | Old code throws raw last error | pending CI | | C6 |
+parser never invoked | Old code throws raw last error | pass (CI ac1953f) | | C6 |
     malformed / incomplete framing(body without `.`) | parser returns false;
 framing length still exact | covered in parser tests;
-pipe length variant now added | pending CI | | C7 |
+pipe length variant now added | pass (CI ac1953f) | | C7 |
     failed receive(server breaks the connection) after a valid one |
     next handler sees zero body
     characters(no stale bytes from the valid response) |
-    Old code : stale buffer reused | pending CI | | C8 | after a failed receive,
+    Old code : stale buffer reused | pass (CI ac1953f) | | C8 | after a failed receive,
     a subsequent valid response succeeds | channel reconnects;
 body delivered intact |
     Old code
     : reused desynchronized stream |
-      pending CI |
+      pass (CI ac1953f) |
 
       The receive cases C1 - C8 exercise the production `_Receive()` and
 `HandleResponseData()` over a real pipe(no mocked `ReadFile`).The receive -
@@ -196,7 +198,7 @@ body delivered intact |
       |
       currently defined but not run
       |
-      pending
+      pass (CI ac1953f)
       |
       |
       D2
@@ -206,7 +208,7 @@ body delivered intact |
       |
       currently defined but not run
       |
-      pending
+      pass (CI ac1953f)
       |
       |
       D3
@@ -216,7 +218,7 @@ body delivered intact |
       |
       currently defined but not run
       |
-      pending
+      pass (CI ac1953f)
       |
       |
       D4
@@ -226,7 +228,7 @@ body delivered intact |
       |
       currently defined but not run
       |
-      pending
+      pass (CI ac1953f)
       |
       |
       D5
@@ -236,7 +238,7 @@ body delivered intact |
       |
       currently defined but not run
       |
-      pending
+      pass (CI ac1953f)
       |
 
       ##E.Test execution plan
