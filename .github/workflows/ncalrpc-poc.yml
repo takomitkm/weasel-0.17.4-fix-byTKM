@@ -23,7 +23,7 @@ on:
 # Only one PoC run per ref at a time; these use local accounts + a shared
 # endpoint name, so parallel runs would collide.
 concurrency:
-  group: ncalrpc-poc-${{ github.ref }}
+  group: ncalrpc-poc-${{ github.ref }}-${{ github.sha }}
   cancel-in-progress: false
 
 jobs:
