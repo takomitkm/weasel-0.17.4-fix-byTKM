@@ -136,8 +136,8 @@ jobs:
           # needed). --assert-standard makes the harness fail if the token is
           # elevated / admin.
           pwsh -NoProfile -File poc/ncalrpc/runas_task.ps1 `
-            -User ".\$($env:UserA)" -Password $env:PW `
-            -Exe "$d\tests_poc.exe" -Arguments "--assert-standard" `
+            -User $env:UserA -Password $env:PW `
+            -Exe "$d\tests_poc.exe" -Arguments "--assert-standard --out `"$d\tests.out`"" `
             -WorkDir $d -OutFile "$d\tests.out" -TimeoutSec 600
           Write-Host "---- tests_poc output (User A) ----"
           Get-Content "$d\tests.out"
@@ -210,7 +210,7 @@ jobs:
           # Query server identity as User A (self): proves account-level, NOT
           # executable-level identity. Recorded, not a hard gate (README marks
           # ncalrpc+WINNT mutual auth as CI-VERIFY).
-          pwsh -NoProfile -File poc/ncalrpc/runas_task.ps1 -User ".\$($env:UserA)" -Password $env:PW `
+          pwsh -NoProfile -File poc/ncalrpc/runas_task.ps1 -User $env:UserA -Password $env:PW `
             -Exe "$d\client_poc.exe" -Arguments "id" -WorkDir $d -OutFile "$d\id.out" -TimeoutSec 60 | Out-Null
           Write-Host "ID=$(Get-Content "$d\id.out" -Raw)"
 
