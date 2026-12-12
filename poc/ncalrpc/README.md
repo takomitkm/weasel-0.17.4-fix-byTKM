@@ -17,14 +17,15 @@ generated stubs and binaries are produced by the build and excluded by
 | File | Role |
 |---|---|
 | `WeaselRpcPoc.idl` | Typed MIDL interface (UUID `9a9e1f37-…`, version 1.0) |
+| `WeaselRpcPoc.acf` | Marks `BlockingOp` `[async]` (block form, no trailing `;`) |
 | `WeaselRpcPocV2.idl` | Same UUID, `version(2.0)` — drives the interface-mismatch test (R9) |
 | `server_poc.cpp` | RPC server: `RpcServerRegisterIfEx` + security callback + per-call identity + managers |
 | `client_poc.cpp` | Minimal standalone client (separate process) |
-| `client_lib.{h,cpp}` | Binding/auth + watchdog timeout helper (shared) |
+| `client_lib.{h,cpp}` | Binding/auth + true RPC async timeout/cancel helper (shared) |
 | `tests_poc.cpp` | Independent-process integration harness (R1–R20 slice) |
 | `poc_common.h` | Shared constants / state layout |
 | `build.ps1` | `midl → cl → link`, echoes every tool + exit code |
-| `runas_task.ps1` | Launch an exe as another user via a scheduled task (no SeTcb) |
+| `runas_cplw.ps1` | Launch an exe as another user (`LogonUser`+`CreateProcessWithTokenW`, Start-Process fallback) |
 | `grant_batch_logon.ps1` | Grant `SeBatchLogonRight` so `/ru` tasks can start |
 
 To rebuild locally (needs an x64 MSVC Developer shell + Windows SDK):
@@ -162,9 +163,13 @@ Weasel must solve itself** (e.g. a shared secret the real client/server exchange
 or code-signing/parent-process attestation) — NOT as something ncalrpc gives for
 free.
 
-Status of the mutual-auth claim: **NEEDS VERIFICATION.** The CI records the
-negotiated attributes via `QueryServerIdentity`/ID observation as informational;
-it is **not** asserted as an achieved security guarantee.
+Status of the mutual-auth claim: **CI-VERIFIED (account level).** With
+`RPC_C_QOS_CAPABILITIES_MUTUAL_AUTH` + the correct account SPN the call
+succeeds (`open=0, call=0`); with a deliberately wrong SPN the bind fails with
+`RPC_S_SEC_PKG_ERROR` (1332). So ncalrpc+WINNT does reject a server whose
+principal differs from the expected one. This remains **account-level**: a
+same-user impostor has the same principal and is indistinguishable — executable
+identity stays an application-layer problem (Q8/Q9).
 
 ## Exactly-once (the honest finding)
 
@@ -196,16 +201,19 @@ Confirmed against MS docs:
 - `RpcCancelThread(Ex)` — usable on ncacn_* / some ncadg, **explicitly not
   ncalrpc**.
 
-The PoC therefore uses a **client-side watchdog** for the timeout/cancel
-experiments: `BlockingOp` is a bounded synchronous manager and the client
-measures elapsed time against its budget. This deliberately does NOT claim a
-true `RpcAsyncCancelCall`/`RpcServerTestCancel` path. In CI, MIDL rejected our
-attempt to apply `[async]` via the ACF to the parameterised `BlockingOp`
-(MIDL2025 across several grammar forms), so the RPC-level async path is
-**NEEDS MORE TESTING**. What IS demonstrated: a client can bound its own wait,
-and a server that keeps executing after the client stops waiting proves
-"cancel is a request, not a stop". All production-shaped procedures stay
-synchronous, preserving Weasel's `ProcessKeyEvent` eat/ignore return semantics.
+The PoC uses a **true RPC async call** for the timeout/cancel experiments:
+`BlockingOp` is marked `[async]` in the ACF (the ACF interface block must NOT be
+terminated with `;` — that trailing semicolon was the actual cause of 15 failed
+CI rounds), the client uses `RpcAsyncInitializeHandle` + event notification +
+`RpcAsyncCancelCall` + `RpcAsyncCompleteCall`, and the server manager receives
+`RPC_ASYNC_STATE*`, polls `RpcServerTestCancel(RpcAsyncGetCallHandle(...))`
+and calls `RpcAsyncAbortCall` / `RpcAsyncCompleteCall`. CI verifies:
+- R15 timeout: abortive cancel returns promptly while the manager is sleeping;
+- R16 cancel: the cooperative manager observes the cancel and aborts;
+- mode E: a manager that ignores the cancel still completes — "cancel is a
+  request, not a stop".
+All production-shaped procedures stay synchronous, preserving Weasel's
+`ProcessKeyEvent` eat/ignore return semantics.
 
 ## Microsoft Learn verification
 
@@ -227,7 +235,7 @@ doc basis.
 | Null-session calls can look authenticated; check NullSession flag | Null Sessions; RPC_CALL_ATTRIBUTES_V2 | VERIFIED |
 | Same-process other endpoints bypass endpoint SD | Be Wary of Other RPC Endpoints Running in the Same Process | VERIFIED |
 | Verify server identity; don't query-then-trust principal | Verify the Server is Who it Claims to Be; Choosing Security QOS Options | VERIFIED |
-| ncalrpc mutual-auth truly works on WINNT | RpcBindingSetAuthInfoEx claims yes; QOS page warns NTLM over-reports | **NEEDS VERIFICATION** |
+| ncalrpc mutual-auth rejects a wrong server principal | RpcBindingSetAuthInfoEx; RPC_SECURITY_QOS | **CI-VERIFIED**: correct SPN open=0; wrong SPN → `RPC_S_SEC_PKG_ERROR` (1332). Still account-level only (same user = same principal). |
 | `/robust` requires Win2000+, guards via `_WIN32_WINNT` | /robust; Targeting Stubs for 32/64-bit | VERIFIED |
 | `[range]` needs /robust; RPC_X_INVALID_BOUND on violation | IDL Techniques for Better Interface and Method Design | VERIFIED |
 | `/target NT62` = /Oicf /error all /robust /protocol all | /target switch | VERIFIED |
@@ -235,7 +243,7 @@ doc basis.
 | Sync timeout/cancel ineffective on ncalrpc | RpcBindingSetOption; RpcMgmtSetComTimeout; RpcCancelThreadEx | VERIFIED |
 | `RPC_CALL_ATTRIBUTES_V2` (PID/principal, ncalrpc) Vista+ | RPC_CALL_ATTRIBUTES_V2_A | VERIFIED |
 | Callback ordering vs unmarshalling | — (no explicit page) | **UNVERIFIED** → CI observes callback-vs-manager order |
-| True RpcAsyncCancelCall on ncalrpc | RpcAsyncCancelCall / Async Call State | **NEEDS MORE TESTING** (ACF `[async]` did not compile in CI) |
+| True RpcAsyncCancelCall on ncalrpc | RpcAsyncCancelCall / Async Call State / RpcServerTestCancel | **VERIFIED in CI** (accepted ACF form + R15/R16 PASS) |
 
 ### Compatibility matrix (min OS)
 
@@ -277,7 +285,7 @@ grounds. `build.ps1` compiles with `_WIN32_WINNT=0x0603` to match.
 | Error handling | one thrown `DWORD` + fault category | RPC status / transport / decode / business / server-result separated |
 | Connection failure | `Connected()`/`_InvalidateAfterReceiveFailure` | binding handle + RPC exceptions |
 | Reconnect | `_Reconnect` + retry-once (exactly-once risk!) | wrapper rebind; must define own retry policy |
-| Timeout / cancel | not built-in (UI-thread 2 s connect bound) | sync APIs are no-ops on ncalrpc; PoC uses a client-side watchdog (true async path NEEDS MORE TESTING) |
+| Timeout / cancel | not built-in (UI-thread 2 s connect bound) | sync APIs are no-ops; true RPC async (`RpcAsyncCancelCall`, server `RpcServerTestCancel`) — CI-verified |
 | Authentication | none at pipe layer (relies on NT pipe ACL) | WINNT/PKT_PRIVACY transport (forced) |
 | Access control | DACL/pipe name (SecurityAttribute SD) | security callback + per-call SID check |
 | Concurrency | per-connection thread + global `g_api_mutex` | runtime thread pool + our mutexes |
@@ -308,9 +316,7 @@ R16 cancel semantics · R17 repeated calls · R18 **side-effect response-loss
 R20 sustained run/rebind stability.
 
 Same-user cases (R1–R13,R15–R18,R20) run via `tests_poc.exe` launched as User A
-through a one-shot scheduled task (`schtasks /ru <user> /rp <pw>`): the child
-gets that user's real non-elevated token, no UAC/firewall/service changes, no
-`SeTcbPrivilege`. R14 launches a User A server and a User B client as two
+by `runas_cplw.ps1` (`LogonUser` + `CreateProcessWithTokenW`, `Start-Process -Credential` fallback): the child gets that user's real non-elevated token, no UAC/firewall/service changes, no `SeTcbPrivilege`. R14 launches a User A server and a User B client as two
 separate task-run users. R19 asserts the process token is **not elevated**
 (`TokenElevation`) and the CI bootstrap separately asserts both test accounts are
 **not members of Administrators**. (`IsUserAnAdmin` is not declared in every
@@ -327,22 +333,80 @@ identical to a hardened enterprise host. Treat "works as standard user on the
 runner" as necessary-but-not-sufficient evidence for production; the school-machine
 recheck is a separate, source-level build from this branch.
 
+## Does this actually reduce maintenance complexity?
+
+The point of the experiment was to stop hand-maintaining the IPC transport.
+Measured against the current tree (lines, approximate):
+
+| Component | Lines | After RPC+MIDL |
+|---|---|---|
+| `PipeChannel.h` + `PipeChannel.cpp` (framing, connect/reconnect, buffer, short-write handling) | 467 | **deleted** — RPC runtime owns transport |
+| `ResponseParser.{h,cpp}` (line protocol + version handshake + duplicate/truncation states) | 419 | **deleted** — typed structs + interface version |
+| Text deserializers (`Deserializer` + 6 that write first, `ActionLoader`…) for `key=value` lines | 334 | **deleted** — MIDL NDR marshalling |
+| IDL + ACF | 0 | ~210 (declarative, no framing code) |
+| Binding/auth/async wrappers (`client_lib`) | 0 | ~150 |
+| Security callback + per-call identity check | 0 | ~110 |
+| MIDL-generated stubs | 0 | ~67 KB generated, **not maintained by hand** |
+| Business logic (sessions, key state, commit) | unchanged | unchanged (still yours) |
+
+Net: roughly **1200 lines of hand-rolled transport/serialization/handshake**
+are replaced by ~360 lines of declarative IDL + thin binding/auth wrappers, and
+the ~67 KB of stub code is generated. The business session/key/commit logic is
+unaffected either way, and the security callback is new code you now own.
+
+Verdict on complexity: **yes for the transport (the part that is painful to
+maintain), no for business/security semantics.** It moves the maintenance burden
+from "our framing/protocol code" to "keep the IDL and the RPC security model
+correct", which is the reduction the task was after — but it is not zero IPC
+code.
+
 ## Verified status (from GitHub Actions)
 
-- Build: `midl → cl → link` green on windows-2022; MIDL emitted
-  `WeaselRpcPoc.h/.{c,s}` + V2 stub, all compiled and linked into three exes.
-- Standard-user same-user suite: **19/19 PASS** under a real non-elevated
-  local account (R19 token-elevation check PASS; R1–R13, R15–R18, R20).
-- Cross-user: User B gets `RPC_S_ACCESS_DENIED` (`RPC_EXCEPTION code=0x5`,
-  exit 3) against User A's server — R14 PASS.
-- Perf (1000 pings, same runner): p50 ≈ 0.012 ms, p95 ≈ 0.014 ms, p99 ≈ 0.016 ms.
+Final green run: `poc` job + `weasel-regression` job both success
+(commit `f969b18`, run 48988456136; earlier full-green `a8e6c49`).
 
-Getting a non-admin process launched on the runner required three mechanisms in
-sequence; only `LogonUser + CreateProcessWithTokenW` succeeded after a
-`Start-Process -Credential` fallback (recorded in `runas_cplw.ps1`). This is
+- Build: `midl → cl → link` green; MIDL emitted `WeaselRpcPoc.h` 4.8 KB,
+  `_c.c` 30.5 KB, `_s.c` 27.2 KB, `V2_s.c` 9.2 KB — real generated stubs.
+- Standard-user same-user suite: **19/19 PASS** under a real non-elevated local
+  account (R19 `TokenElevation` check PASS; R1–R13, R15–R18, R20).
+- **True RPC async cancel: R15-timeout PASS, R16-cancel PASS** (real
+  `RpcAsyncCancelCall` + server `RpcServerTestCancel`/`RpcAsyncAbortCall`).
+- Cross-user: User B gets `RPC_S_ACCESS_DENIED` (`RPC_EXCEPTION code=0x5`) —
+  R14 PASS.
+- **Mutual-auth (account level): correct SPN open=0; wrong SPN bind fails with
+  `RPC_S_SEC_PKG_ERROR` (1332)** — ncalrpc+WINNT rejects a mismatched server
+  principal. Still account-level only.
+- Identity observation: `ID user=…\NcalrpcPocUserA pid=… proto=1`.
+- Production isolation: `ISOLATION_GUARD=PASS` (no production file touched).
+- Production regression: `weasel-regression` built Weasel and ran the Named Pipe
+  `TestResponseParser` regression green — `PROD_REGRESSION=PASS`.
+
+Getting a non-admin process launched on the runner required `schtasks` (blocked
+by batch-logon), `CreateProcessWithLogonW` (blocked because the fresh user has no
+profile yet, win32=3/203), and finally `LogonUser + CreateProcessWithTokenW` with
+a `Start-Process -Credential` fallback (see `runas_cplw.ps1`). This is
 runner-environment evidence, not a claim that every enterprise policy allows it.
 
 ## Verdict
 
-See the task's final report (delivered in the PR-less push summary). This README
-records the design; the **evidence** for each claim is the linked Actions run.
+**GO for production migration design**, on the agreed criterion — reducing how
+much custom IPC we maintain — not on performance (deliberately out of scope; the
+transport is the OS's own, and a same-machine A/B was not run).
+
+What CI proves: MIDL generates real typed stubs; cross-process ncalrpc works
+fully; it runs under a standard non-elevated user; a different local user is
+denied; the true RPC async timeout/cancel path works; mutual auth actually
+rejects a wrong server principal (account-level); and the production Weasel
+build + Named Pipe regression are unaffected (isolation guard green).
+
+What migration must still own (RPC does NOT do for you): the session/key/commit
+business state machine, the security callback + per-call identity check, the
+exactly-once / request-id dedup gap (the server-then-crash ambiguity is real and
+was demonstrated), and the fixed-payload size limit (bounded structs must be
+sized to real librime context/candidate payloads, or use conformant arrays — a
+design decision with a marshalling cost).
+
+Not a blocker, but do before committing to the swap: (1) measure real-payload
+size needs, (2) decide the executable-identity strategy the runtime can't give
+(a same-user impostor is indistinguishable), (3) re-run the standard-user path on
+the school machine, since CI only proves a vanilla Windows runner.
