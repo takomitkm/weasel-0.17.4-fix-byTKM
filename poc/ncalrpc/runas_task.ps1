@@ -1,19 +1,17 @@
-# runas_task.ps1 -- run an exe as a specific local user WITHOUT admin LSA hacks.
+# runas_task.ps1 -- run an exe as a specific local user via a one-shot task.
 #
-# Uses Start-Process -Credential, which on Windows uses CreateProcessWithLogonW.
-# Per MS docs that API needs only the "Log On Locally" right (granted to all
-# users on workstations/servers) and DOES NOT require SeTcbPrivilege or an
-# SeBatchLogonRight grant. The GitHub runner is elevated but we still launch the
-# child with the target user's real, non-elevated token.
+# Uses schtasks /create /ru <user> /rp <pass> /sc once, which gives the child a
+# real non-elevated token for that user. Unlike CreateProcessWithLogonW this
+# needs no SeTcbPrivilege, and Windows Task Scheduler handles the batch-logon
+# right when an admin creates a task with stored credentials.
 #
-# Emits machine-parseable lines CI greps:
-#   RUNAS_EXIT=<code>
-#   RUNAS_DONE
-# Child stdout/stderr -> $OutFile (redirected via cmd /c so we can capture both
-# and also drop the exit code into $OutFile.exit).
+# The task runs a small CRLF wrapper .cmd that invokes the target exe and drops
+# its exit code in $OutFile.exit. stdout/stderr of the exe go to $OutFile.
+#
+# Emits: RUNAS_PID / RUNAS_EXIT / RUNAS_DONE (machine-parseable by CI).
 [CmdletBinding()]
 param(
-    [Parameter(Mandatory = $true)][string]$User,     # e.g. "NcalrpcPocUserA" (no .\).
+    [Parameter(Mandatory = $true)][string]$User,     # plain local username
     [Parameter(Mandatory = $true)][string]$Password,
     [Parameter(Mandatory = $true)][string]$Exe,
     [string]$Arguments = "",
@@ -23,32 +21,29 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 
-$sp = ConvertTo-SecureString $Password -AsPlainText -Force
-$cred = New-Object System.Management.Automation.PSCredential($User, $sp)
-
+$taskName = "ncalrpc-poc-" + [guid]::NewGuid().ToString("N").Substring(0, 12)
 $exitFile = "$OutFile.exit"
 Remove-Item $exitFile -ErrorAction SilentlyContinue
 Remove-Item $OutFile -ErrorAction SilentlyContinue
-# Use a wrapper .cmd (written with CRLF) so no nested cmd-quote ambiguity:
-# the child's stdout/stderr go to $OutFile, its exit code to $OutFile.exit.
-$wrapper = Join-Path $WorkDir ("runas-" + [guid]::NewGuid().ToString("N").Substring(0,8) + ".cmd")
+
+# Wrapper written as ASCII + CRLF: .cmd parsed incorrectly with LF endings.
+$wrapper = Join-Path $WorkDir ($taskName + ".cmd")
 $lines = @(
   '@echo off',
-  'call "' + $Exe + '" ' + $Arguments,
-  'echo %ERRORLEVEL% > "' + $exitFile + '"'
+  ('call "' + $Exe + '" ' + $Arguments + ' > "' + $OutFile + '" 2>&1'),
+  ('echo %ERRORLEVEL% > "' + $exitFile + '"')
 )
 [System.IO.File]::WriteAllText($wrapper, ($lines -join "`r`n") + "`r`n", [System.Text.Encoding]::ASCII)
 
-# CreateProcessWithLogonW (used by -Credential) needs a real EXE: a bare .cmd
-# path is not directly executable. Launch cmd.exe /c <wrapper> instead.
-$p = Start-Process -FilePath "$env:SystemRoot\System32\cmd.exe" `
-                   -ArgumentList @('/c', $wrapper) `
-                   -WorkingDirectory $WorkDir `
-                   -Credential $cred `
-                   -WindowStyle Hidden `
-                   -PassThru
-if (-not $p) { throw "Start-Process returned no process for $User" }
-Write-Host "RUNAS_PID=$($p.Id)"
+$tr = '"' + "$env:SystemRoot\System32\cmd.exe" + '" /c "' + $wrapper + '"'
+& schtasks /create /tn $taskName /tr $tr /sc once /st 00:00 /ru $User /rp $Password /f | Out-Null
+if ($LASTEXITCODE -ne 0) {
+    Remove-Item $wrapper -ErrorAction SilentlyContinue
+    Write-Host "RUNAS_EXIT=9001`nRUNAS_DONE"
+    throw "schtasks create failed rc=$LASTEXITCODE for $User"
+}
+& schtasks /run /tn $taskName | Out-Null
+Write-Host "RUNAS_PID=task:$taskName"
 
 $deadline = (Get-Date).AddSeconds($TimeoutSec)
 $exitCode = $null
@@ -58,15 +53,15 @@ while ((Get-Date) -lt $deadline) {
         $txt = (Get-Content $exitFile -Raw -ErrorAction SilentlyContinue)
         if ($txt -and $txt.Trim().Length -gt 0) { $exitCode = [int]($txt.Trim()); break }
     }
-    Start-Sleep -Milliseconds 400
+    Start-Sleep -Milliseconds 500
 }
-if ($null -eq $exitCode) {
-    try { $p.Kill($true) } catch {}
-    Remove-Item $wrapper -ErrorAction SilentlyContinue
-    Write-Host "RUNAS_EXIT=9002`nRUNAS_DONE"
-    throw "process as $User did not finish within ${TimeoutSec}s"
-}
+& schtasks /delete /tn $taskName /f | Out-Null
 Remove-Item $wrapper -ErrorAction SilentlyContinue
+
+if ($null -eq $exitCode) {
+    Write-Host "RUNAS_EXIT=9002`nRUNAS_DONE"
+    throw "task as $User did not finish within ${TimeoutSec}s"
+}
 Write-Host "RUNAS_EXIT=$exitCode"
 Write-Host "RUNAS_DONE"
 exit $exitCode
