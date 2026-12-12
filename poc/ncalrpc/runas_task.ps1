@@ -1,20 +1,19 @@
-# runas_task.ps1 -- run an exe as a specific local user WITHOUT SeTcbPrivilege.
+# runas_task.ps1 -- run an exe as a specific local user WITHOUT admin LSA hacks.
 #
-# Why scheduled tasks and not Start-Process -Credential / CreateProcessWithLogonW:
-# those require the calling token to hold SeTcbPrivilege ("act as part of the
-# operating system"). A GitHub-hosted Windows runner is elevated/admin but does
-# NOT grant SeTcb by default, so the credential-based spawn is unreliable there.
-# A one-shot scheduled task registered with /RU <user> /RP <pass> launches the
-# process with that user's real (non-elevated) token and needs no SeTcb.
+# Uses Start-Process -Credential, which on Windows uses CreateProcessWithLogonW.
+# Per MS docs that API needs only the "Log On Locally" right (granted to all
+# users on workstations/servers) and DOES NOT require SeTcbPrivilege or an
+# SeBatchLogonRight grant. The GitHub runner is elevated but we still launch the
+# child with the target user's real, non-elevated token.
 #
-# Emits three machine-parseable lines the workflow greps, plus writes files:
-#   RUNAS_PID=<pid>
+# Emits machine-parseable lines CI greps:
 #   RUNAS_EXIT=<code>
 #   RUNAS_DONE
-# stdout/stderr of the child go to $OutFile; exit code also to $OutFile.exit.
+# Child stdout/stderr -> $OutFile (redirected via cmd /c so we can capture both
+# and also drop the exit code into $OutFile.exit).
 [CmdletBinding()]
 param(
-    [Parameter(Mandatory = $true)][string]$User,     # e.g. .\NcalrpcPocUserA
+    [Parameter(Mandatory = $true)][string]$User,     # e.g. "NcalrpcPocUserA" (no .\).
     [Parameter(Mandatory = $true)][string]$Password,
     [Parameter(Mandatory = $true)][string]$Exe,
     [string]$Arguments = "",
@@ -24,40 +23,38 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 
-$taskName = "ncalrpc-poc-" + [guid]::NewGuid().ToString("N").Substring(0, 8)
-# Wrap: cmd /c "<exe> <args> > outfile 2>&1 & echo exitcode>outfile.exit"
-# Using a batch shim keeps redirection + exit code capture simple and robust.
-$bat = Join-Path $WorkDir ($taskName + ".cmd")
-"@echo off" | Set-Content -Encoding ascii $bat
-"`"$Exe`" $Arguments > `"$OutFile`" 2>&1" | Add-Content -Encoding ascii $bat
-"echo %ERRORLEVEL% > `"$OutFile.exit`"" | Add-Content -Encoding ascii $bat
-# Also drop a PID marker the wrapper can't easily do; the workflow correlates by
-# process image name instead, so PID here is best-effort.
-"echo %COMPUTERNAME%" | Out-Null
+$sp = ConvertTo-SecureString $Password -AsPlainText -Force
+$cred = New-Object System.Management.Automation.PSCredential($User, $sp)
 
-schtasks /create /tn $taskName /tr "`"$bat`"" /sc once /st 00:00 /ru $User /rp $Password /f | Out-Null
-if ($LASTEXITCODE -ne 0) {
-    Write-Host "RUNAS_EXIT=9001`nRUNAS_DONE"; throw "schtasks create failed rc=$LASTEXITCODE for $User"
-}
-schtasks /run /tn $taskName | Out-Null
+$exitFile = "$OutFile.exit"
+Remove-Item $exitFile -ErrorAction SilentlyContinue
+# cmd /c <exe args> > out 2>&1 & echo %ERRORLEVEL% > exitfile
+$cmdLine = '/c ""{0}" {1} > "{2}" 2>&1 & echo %ERRORLEVEL% > "{3}""' -f `
+    $Exe, $Arguments, $OutFile, $exitFile
 
-# Poll for the exit file (task completed) or timeout.
+$p = Start-Process -FilePath "$env:SystemRoot\System32\cmd.exe" `
+                   -ArgumentList $cmdLine `
+                   -WorkingDirectory $WorkDir `
+                   -Credential $cred `
+                   -WindowStyle Hidden `
+                   -PassThru
+if (-not $p) { throw "Start-Process returned no process for $User" }
+Write-Host "RUNAS_PID=$($p.Id)"
+
 $deadline = (Get-Date).AddSeconds($TimeoutSec)
 $exitCode = $null
 while ((Get-Date) -lt $deadline) {
-    if (Test-Path "$OutFile.exit") {
-        Start-Sleep -Milliseconds 400  # let file flush
-        $txt = (Get-Content "$OutFile.exit" -Raw -ErrorAction SilentlyContinue)
+    if (Test-Path $exitFile) {
+        Start-Sleep -Milliseconds 300
+        $txt = (Get-Content $exitFile -Raw -ErrorAction SilentlyContinue)
         if ($txt -and $txt.Trim().Length -gt 0) { $exitCode = [int]($txt.Trim()); break }
     }
-    Start-Sleep -Milliseconds 500
+    Start-Sleep -Milliseconds 400
 }
-schtasks /delete /tn $taskName /f | Out-Null
-Remove-Item $bat -ErrorAction SilentlyContinue
-
 if ($null -eq $exitCode) {
-    Write-Host "RUNAS_EXIT=9002`nRUNAS_DONE"   # timeout
-    throw "task as $User did not finish within ${TimeoutSec}s"
+    try { $p.Kill($true) } catch {}
+    Write-Host "RUNAS_EXIT=9002`nRUNAS_DONE"
+    throw "process as $User did not finish within ${TimeoutSec}s"
 }
 Write-Host "RUNAS_EXIT=$exitCode"
 Write-Host "RUNAS_DONE"

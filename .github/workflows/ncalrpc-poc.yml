@@ -79,11 +79,10 @@ jobs:
               throw "$u unexpectedly in Administrators"
             }
           }
-          # Scheduled tasks that run as another user need SeBatchLogonRight.
-          # (Local, ephemeral, non-UAC, non-firewall; removed with the account.)
-          & .\poc\ncalrpc\grant_batch_logon.ps1 -User $env:UserA
-          & .\poc\ncalrpc\grant_batch_logon.ps1 -User $env:UserB
           # Writable per-user test dirs, ACL granted by SID (avoids name resolution).
+          # NOTE: no SeBatchLogonRight / LSA grant: we launch users via
+          # Start-Process -Credential (CreateProcessWithLogonW), which needs only
+          # the standard "Log On Locally" right, per MS docs.
           foreach ($u in $env:UserA, $env:UserB) {
             $d = "C:\Windows\Temp\ncalrpc-$u"
             if (Test-Path $d) { Remove-Item $d -Recurse -Force }
@@ -158,13 +157,17 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $dirA = "C:\Windows\Temp\ncalrpc-$env:UserA"
           $dirB = "C:\Windows\Temp\ncalrpc-$env:UserB"
-          # 1) Start a LONG-LIVED server as User A (background task, not waiting
-          #    for exit). We register a task that just runs server_poc.exe.
-          $serverTask = "ncalrpc-poc-srvA-" + [guid]::NewGuid().ToString('N').Substring(0,8)
-          $bat = "$dirA\srv.cmd"
-          "@echo off`r`n`"$dirA\server_poc.exe`" --ready-file `"$dirA\crossready.txt`" --print-status > `"$dirA\srv.log`" 2>&1`r`n" | Set-Content -Encoding ascii $bat
-          schtasks /create /tn $serverTask /tr "`"$bat`"" /sc once /st 00:00 /ru ".\$($env:UserA)" /rp $env:PW /f | Out-Null
-          schtasks /run /tn $serverTask | Out-Null
+          function Cred($u) {
+            $s = ConvertTo-SecureString $env:PW -AsPlainText -Force
+            New-Object System.Management.Automation.PSCredential($u, $s)
+          }
+          # 1) Start a LONG-LIVED server as User A (non-elevated token).
+          Remove-Item "$dirA\crossready.txt" -ErrorAction SilentlyContinue
+          $credA = Cred $env:UserA
+          $server = Start-Process -FilePath "$dirA\server_poc.exe" `
+            -ArgumentList '--ready-file', "$dirA\crossready.txt", '--print-status' `
+            -WorkingDirectory $dirA -Credential $credA -WindowStyle Hidden -PassThru
+          Write-Host "SRV_A_PID=$($server.Id)"
           # Wait for User A server READY.
           $ready = $false
           for ($i=0; $i -lt 40; $i++) {
@@ -173,24 +176,18 @@ jobs:
             }
             Start-Sleep -Milliseconds 500
           }
-          if (-not $ready) { schtasks /delete /tn $serverTask /f; throw "User A server never reached READY" }
-          # 2) Run a client AS User B against that same endpoint. It must be
-          #    denied by User A's security callback (different user SID).
-          $bTask = "ncalrpc-poc-cliB-" + [guid]::NewGuid().ToString('N').Substring(0,8)
-          $bBat = "$dirB\cliB.cmd"
-          "@echo off`r`n`"$dirB\client_poc.exe`" info > `"$dirB\cliB.out`" 2>&1`r`necho %ERRORLEVEL% > `"$dirB\cliB.exit`"`r`n" | Set-Content -Encoding ascii $bBat
-          schtasks /create /tn $bTask /tr "`"$bBat`"" /sc once /st 00:00 /ru ".\$($env:UserB)" /rp $env:PW /f | Out-Null
-          schtasks /run /tn $bTask | Out-Null
-          $done = $false
-          for ($i=0; $i -lt 40; $i++) {
-            if (Test-Path "$dirB\cliB.exit") { $done = $true; break }
-            Start-Sleep -Milliseconds 500
-          }
-          $bExit = if ($done) { [int](Get-Content "$dirB\cliB.exit" -Raw).Trim() } else { -1 }
+          if (-not $ready) { $server.Kill($true); throw "User A server never reached READY" }
+          # 2) Run a client AS User B against that same endpoint via the SAME
+          #    credential helper (Start-Process -Credential). It must be denied.
+          Remove-Item "$dirB\cliB.out" -ErrorAction SilentlyContinue
+          pwsh -NoProfile -File poc/ncalrpc/runas_task.ps1 `
+            -User $env:UserB -Password $env:PW `
+            -Exe "$dirB\client_poc.exe" -Arguments "info" `
+            -WorkDir $dirB -OutFile "$dirB\cliB.out" -TimeoutSec 90
+          $bExit = $LASTEXITCODE
           $bOut  = if (Test-Path "$dirB\cliB.out") { Get-Content "$dirB\cliB.out" -Raw } else { '' }
-          # Cleanup server + task.
-          schtasks /delete /tn $serverTask /f | Out-Null
-          schtasks /delete /tn $bTask /f | Out-Null
+          # Cleanup server.
+          $server.Kill($true)
           Get-Process server_poc, client_poc -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
           Write-Host "USERB_EXIT=$bExit"
           Write-Host "USERB_OUT=$bOut"
