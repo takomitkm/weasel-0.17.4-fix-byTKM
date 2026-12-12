@@ -34,7 +34,8 @@ RPC_STATUS PocClientOpen(PocClient* c,
   c->wstrBinding = PocMakeStringBinding(endpoint);
   std::vector<wchar_t> mutableBinding(c->wstrBinding.begin(), c->wstrBinding.end());
   mutableBinding.push_back(0);
-  RPC_STATUS st = RpcBindingFromStringBindingW(mutableBinding.data(), &c->binding);
+  RPC_STATUS st = RpcBindingFromStringBindingW(
+      reinterpret_cast<RPC_WSTR>(mutableBinding.data()), &c->binding);
   if (st != RPC_S_OK)
     return st;
 

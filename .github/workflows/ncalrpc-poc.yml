@@ -92,6 +92,20 @@ jobs:
             Write-Host "PREP dir=$d sid=$sid user=$u"
           }
 
+      - name: Dump generated async prototype (for signature verification)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          Import-Module (Join-Path $vs "Common7\Tools\Microsoft.VisualStudio.DevShell.dll")
+          Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments '-arch=x64 -host_arch=x64' | Out-Null
+          New-Item -ItemType Directory -Force poc/ncalrpc/build | Out-Null
+          midl.exe /nologo /target NT62 /notlb /out (Join-Path (Get-Location) 'poc/ncalrpc/build') (Join-Path (Get-Location) 'poc/ncalrpc/WeaselRpcPoc.idl')
+          Write-Host "=== generated BlockingOp declarations ==="
+          Select-String -Path poc/ncalrpc/build/WeaselRpcPoc.h -Pattern 'BlockingOp' | ForEach-Object { Write-Host ('SIG_H ' + $_.Line.Trim()) }
+          Select-String -Path poc/ncalrpc/build/WeaselRpcPoc_c.c -Pattern 'BlockingOp' | ForEach-Object { Write-Host ('SIG_C ' + $_.Line.Trim()) }
+
       - name: Build the PoC (midl -> cl -> link) as admin
         shell: pwsh
         run: |
@@ -109,9 +123,6 @@ jobs:
             Write-Host "MIDLGEN $f $((Get-Item $p).Length)bytes"
           }
           # Confirm the generated client/server stubs compiled to objects.
-          # Print the exact generated async prototypes so a signature mismatch
-          # is diagnosable from CI logs without a local Windows SDK (AGENTS.md).
-          Select-String -Path poc/ncalrpc/build/WeaselRpcPoc.h -Pattern 'BlockingOp' | ForEach-Object { Write-Host ('SIG ' + $_.Line.Trim()) }
           foreach ($f in 'WeaselRpcPoc_c.obj','WeaselRpcPoc_s.obj') {
             if (-not (Test-Path (Join-Path 'poc/ncalrpc/build' $f))) { throw "missing $f" }
           }
