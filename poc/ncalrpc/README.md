@@ -197,12 +197,16 @@ Confirmed against MS docs:
 - `RpcCancelThread(Ex)` — usable on ncacn_* / some ncadg, **explicitly not
   ncalrpc**.
 
-So the client wrapper uses **async RPC** (`[async] BlockingOp`,
-`RpcAsyncInitializeHandle` + `RpcNotificationTypeEvent` + `u.hEvent`,
-`RpcAsyncCancelCall`, `RpcAsyncCompleteCall`) with a client-side watchdog event.
-The other procedures stay **synchronous** to preserve Weasel's `ProcessKeyEvent`
-eat/ignore return semantics — async is used only where timeout/cancel genuinely
-needs it, not everywhere.
+The PoC therefore uses a **client-side watchdog** for the timeout/cancel
+experiments: `BlockingOp` is a bounded synchronous manager and the client
+measures elapsed time against its budget. This deliberately does NOT claim a
+true `RpcAsyncCancelCall`/`RpcServerTestCancel` path. In CI, MIDL rejected our
+attempt to apply `[async]` via the ACF to the parameterised `BlockingOp`
+(MIDL2025 across several grammar forms), so the RPC-level async path is
+**NEEDS MORE TESTING**. What IS demonstrated: a client can bound its own wait,
+and a server that keeps executing after the client stops waiting proves
+"cancel is a request, not a stop". All production-shaped procedures stay
+synchronous, preserving Weasel's `ProcessKeyEvent` eat/ignore return semantics.
 
 ## Microsoft Learn verification
 
@@ -232,6 +236,7 @@ doc basis.
 | Sync timeout/cancel ineffective on ncalrpc | RpcBindingSetOption; RpcMgmtSetComTimeout; RpcCancelThreadEx | VERIFIED |
 | `RPC_CALL_ATTRIBUTES_V2` (PID/principal, ncalrpc) Vista+ | RPC_CALL_ATTRIBUTES_V2_A | VERIFIED |
 | Callback ordering vs unmarshalling | — (no explicit page) | **UNVERIFIED** → CI observes callback-vs-manager order |
+| True RpcAsyncCancelCall on ncalrpc | RpcAsyncCancelCall / Async Call State | **NEEDS MORE TESTING** (ACF `[async]` did not compile in CI) |
 
 ### Compatibility matrix (min OS)
 
