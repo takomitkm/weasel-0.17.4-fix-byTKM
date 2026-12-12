@@ -162,22 +162,20 @@ jobs:
             $s = ConvertTo-SecureString $env:PW -AsPlainText -Force
             New-Object System.Management.Automation.PSCredential($u, $s)
           }
-          # 1) Start a LONG-LIVED server as User A via a scheduled task (same
-          #    proven mechanism as the harness launch; avoids CreateProcessWith-
-          #    LogonW which produced no observable child in earlier rounds).
+          # 1) Start a LONG-LIVED server as User A with the proven launcher.
+          #    schtasks needs batch-logon right; CreateProcessWithLogonW (with
+          #    Start-Process fallback) already worked for the harness.
           Remove-Item "$dirA\crossready.txt" -ErrorAction SilentlyContinue
-          $srvTask = "ncalrpc-poc-srv-" + [guid]::NewGuid().ToString('N').Substring(0,10)
-          $srvCmd = "$dirA\$srvTask.cmd"
-          $srvLines = @(
-            '@echo off',
-            ('"' + $dirA + '\server_poc.exe" --ready-file "' + $dirA + '\crossready.txt" --print-status > "' + $dirA + '\srv.log" 2>&1')
-          )
-          [System.IO.File]::WriteAllText($srvCmd, ($srvLines -join "`r`n") + "`r`n", [System.Text.Encoding]::ASCII)
-          $srvTr = '"' + "$env:SystemRoot\System32\cmd.exe" + '" /c "' + $srvCmd + '"'
-          & schtasks /create /tn $srvTask /tr $srvTr /sc once /st 00:00 /ru $env:UserA /rp $env:PW /f | Out-Null
-          if ($LASTEXITCODE -ne 0) { throw "schtasks create server failed rc=$LASTEXITCODE" }
-          & schtasks /run /tn $srvTask | Out-Null
-          Write-Host "SRV_A_TASK=$srvTask"
+          $env:SRVEXE = "$dirA\server_poc.exe"
+          $env:DIRA = $dirA
+          $env:RUNAS_CHILD_ARGS = '--ready-file "{0}" --print-status' -f "$dirA\crossready.txt"
+          $srvJob = Start-Job -ScriptBlock {
+            pwsh -NoProfile -File poc/ncalrpc/runas_cplw.ps1 `
+              -User $env:UserA -Password $env:PW `
+              -Exe "$env:SRVEXE" -WorkDir $env:DIRA `
+              -OutFile "$env:DIRA\srv.log" -TimeoutSec 300
+          }
+          Write-Host "SRV_A_JOB=$($srvJob.Id)"
           # Wait for User A server READY.
           $ready = $false
           for ($i=0; $i -lt 40; $i++) {
@@ -186,7 +184,7 @@ jobs:
             }
             Start-Sleep -Milliseconds 500
           }
-          if (-not $ready) { schtasks /delete /tn $srvTask /f | Out-Null; throw "User A server never reached READY" }
+          if (-not $ready) { Stop-Job $srvJob -ErrorAction SilentlyContinue; throw "User A server never reached READY" }
           # 2) Run a client AS User B against that same endpoint via the SAME
           #    credential helper (Start-Process -Credential). It must be denied.
           Remove-Item "$dirB\cliB.out" -ErrorAction SilentlyContinue
@@ -198,8 +196,8 @@ jobs:
           $bExit = $LASTEXITCODE
           $bOut  = if (Test-Path "$dirB\cliB.out") { Get-Content "$dirB\cliB.out" -Raw } else { '' }
           # Cleanup server task + processes.
-          schtasks /delete /tn $srvTask /f | Out-Null
-          Remove-Item $srvCmd -ErrorAction SilentlyContinue
+          Stop-Job $srvJob -ErrorAction SilentlyContinue
+          Remove-Job $srvJob -Force -ErrorAction SilentlyContinue
           Get-Process server_poc, client_poc -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
           Write-Host "USERB_EXIT=$bExit"
           Write-Host "USERB_OUT=$bOut"
