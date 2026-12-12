@@ -48,6 +48,17 @@ static PROCESS_INFORMATION g_server = {};
 static std::wstring g_readyFile;
 static unsigned g_readySeq = 0;
 
+// Formatted line to stdout (which --out may have redirected to a file).
+static void line(const wchar_t* fmt, ...) {
+  wchar_t buf[2048];
+  va_list ap;
+  va_start(ap, fmt);
+  _vsnwprintf_s(buf, 2048, fmt, ap);
+  va_end(ap);
+  wprintf(L"%s\n", buf);
+  fflush(stdout);
+}
+
 void chk(const wchar_t* id, bool ok, const wchar_t* detail = L"") {
   if (GetTickCount64() > g_deadline) {
     wprintf(L"%s FAIL global-timeout-exceeded\n", id);
