@@ -5,8 +5,9 @@
 // Procedure names differ from v1 on purpose (PingV2) to avoid C symbol
 // collisions when both stubs are linked into one server binary.
 
-#include <rpc.h>
-#include <rpcndr.h>
+// handle_t, wchar_t and the basic types below are MIDL built-ins.
+// Do NOT #include <rpc.h>/<rpcndr.h> here: they pull winnt.h into MIDL,
+// which cannot parse C-only constructs (_declspec, __forceinline).
 
 [
     uuid(9a9e1f37-6c2e-4f2a-9b7d-5e8f0c1a2b34),

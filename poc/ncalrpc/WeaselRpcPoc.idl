@@ -16,8 +16,9 @@
 // heap allocation; the runtime allocators are supplied for completeness.
 // Bounds mirror WEASEL_IPC_BUFFER_SIZE (4 KB) of the pipe channel.
 
-#include <rpc.h>
-#include <rpcndr.h>
+// handle_t, wchar_t and the basic types below are MIDL built-ins.
+// Do NOT #include <rpc.h>/<rpcndr.h> here: they pull winnt.h into MIDL,
+// which cannot parse C-only constructs (_declspec, __forceinline).
 
 // Dedicated PoC interface UUID (not the production interface). version(1.0):
 // major 1 mirrors WEASEL_IPC_PROTOCOL_VERSION as the compatibility epoch. A
