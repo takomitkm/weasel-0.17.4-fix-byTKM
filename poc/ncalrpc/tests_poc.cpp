@@ -116,7 +116,7 @@ static ServerGate launch_server(const std::wstring& extraArgs, bool track,
     *outPid = pi.dwProcessId;
 
   ServerGate gate = G_TIMEOUT;
-  ULONGLONG until = GetTickCount64() + 10000;
+  ULONGLONG until = GetTickCount64() + 60000;  // first run may be AV-scanned
   while (GetTickCount64() < until) {
     FILE* f = _wfopen(marker.c_str(), L"rb");
     if (f) {
@@ -150,7 +150,7 @@ static ServerGate launch_server(const std::wstring& extraArgs, bool track,
       size_t mn = fread(mb, 1, sizeof(mb) - 1, mf);
       fclose(mf);
       mb[mn] = 0;
-      line(L"NOTE server_marker=%S", mb);
+      line(L"NOTE server_marker_len=%u text=%S", (unsigned)mn, mb);
     } else {
       line(L"NOTE server_marker=<absent>");
     }
@@ -232,6 +232,46 @@ void __RPC_USER midl_user_free(void* p) {
 // SEH-isolated call helpers (no C++ objects with destructors in these
 // functions, so MSVC C2712 does not apply). Return true if an RPC exception
 // was raised; false on success.
+// Full session/key/commit chain, SEH-isolated. POD locals only, so no C2712.
+static bool guarded_full_chain(handle_t h) {
+  RpcTryExcept {
+    RpcClientInfo ci = {};
+    wcscpy_s(ci.clientApp, L"tests_poc.exe");
+    wcscpy_s(ci.clientType, L"tsf");
+    RpcSessionId sid = 0;
+    long err = 0;
+    StartSession(h, ci, 1001, &sid, &err);
+    if (sid == 0 || err != POC_OK)
+      return false;
+    RpcKeyReply reply = {};
+    ProcessKeyEvent(h, (KeyEventPacked)L'a', sid, 0, &reply);
+    if (reply.eaten != 1 || reply.commLines[0][0] != L'G')
+      return false;
+    long committed = 0, cerr = 0;
+    CommitComposition(h, sid, 2001, &committed, &cerr);
+    return committed == 1 && cerr == POC_OK;
+  }
+  RpcExcept(1) { return false; }
+  RpcEndExcept
+}
+
+// Empty/illegal-argument checks, SEH-isolated.
+static bool guarded_badargs(handle_t h) {
+  RpcTryExcept {
+    RpcClientInfo ci = {};
+    RpcSessionId sid = 1;
+    long err = 0;
+    StartSession(h, ci, 0, &sid, &err);
+    if (err != POC_E_BADARG)
+      return false;
+    RpcKeyReply reply = {};
+    ProcessKeyEvent(h, 0, 0, 0, &reply);
+    return reply.errorCode == POC_E_NOSUCHSESSION;
+  }
+  RpcExcept(1) { return false; }
+  RpcEndExcept
+}
+
 // Guarded scalar Ping for hot loops: returns false instead of raising.
 static bool guarded_ping_ok(handle_t h, long sid, long expect) {
   RpcTryExcept { return Ping(h, (RpcSessionId)sid) == expect; }
@@ -337,22 +377,8 @@ int wmain(int argc, wchar_t** argv) {
 
   // ---- R5: variable-length text + full call chain (session/key/commit) ----
   {
-    RpcClientInfo ci = {};
-    wcscpy_s(ci.clientApp, L"tests_poc.exe");
-    wcscpy_s(ci.clientType, L"tsf");
-    RpcSessionId sid = 0;
-    long err = 0;
-    StartSession(c.binding, ci, 1001, &sid, &err);
-    bool chain = (sid != 0 && err == POC_OK);
-
-    RpcKeyReply reply = {};
-    ProcessKeyEvent(c.binding, (KeyEventPacked)L'a', sid, 0, &reply);
-    bool text = (reply.eaten == 1 && reply.commLines[0][0] == L'G');
-
-    long committed = 0, cerr = 0;
-    CommitComposition(c.binding, sid, 2001, &committed, &cerr);
-    bool commit = (committed == 1 && cerr == POC_OK);
-    chk(L"R5-chain", chain && text && commit, L"chain/text/commit broken");
+    bool chainOk = guarded_full_chain(c.binding);
+    chk(L"R5-chain", chainOk, L"chain/text/commit broken");
   }
 
   // ---- R6 / R7: payload boundary ([range] + /robust) ----
@@ -373,16 +399,8 @@ int wmain(int argc, wchar_t** argv) {
 
   // ---- R8: empty / illegal args ----
   {
-    RpcClientInfo ci = {};  // empty clientApp -> business reject
-    RpcSessionId sid = 1;
-    long err = 0;
-    StartSession(c.binding, ci, 0, &sid, &err);
-    bool badarg = (err == POC_E_BADARG);
-
-    RpcKeyReply reply = {};
-    ProcessKeyEvent(c.binding, 0, 0, 0, &reply);
-    bool nosuch = (reply.errorCode == POC_E_NOSUCHSESSION);
-    chk(L"R8-illegal", badarg && nosuch, L"illegal-arg not rejected");
+    bool r8 = guarded_badargs(c.binding);
+    chk(L"R8-illegal", r8, L"illegal-arg not rejected");
   }
 
   // ---- R12: multi-client concurrency (8 threads, same user) ----
