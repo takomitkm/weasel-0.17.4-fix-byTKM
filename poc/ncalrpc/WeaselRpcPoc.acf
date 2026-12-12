@@ -10,5 +10,5 @@
 
 interface WeaselRpcPoc
 {
-    [async] BlockingOp(void);
+    [async] BlockingOp(mode, waitMs, serverFinished);
 };
