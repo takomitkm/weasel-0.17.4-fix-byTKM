@@ -177,10 +177,10 @@ static bool wait_ready(const wchar_t* endpoint, PocClient* c,
   return false;
 }
 
-void* __RPC_USER MIDL_user_allocate(size_t b) {
+void* __RPC_USER midl_user_allocate(size_t b) {
   return malloc(b);
 }
-void __RPC_USER MIDL_user_free(void* p) {
+void __RPC_USER midl_user_free(void* p) {
   free(p);
 }
 

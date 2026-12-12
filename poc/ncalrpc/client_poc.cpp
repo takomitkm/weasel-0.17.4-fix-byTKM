@@ -23,12 +23,12 @@ static void usage() {
           L" payload <len> | block <mode> <waitMs> <timeoutMs> <abortive0/1>\n");
 }
 
-// Client-side allocators for MIDL [out] heap params (if any). Fixed structs mean
-// none are used on the hot path, but provide them for safety / future params.
-void* __RPC_USER MIDL_user_allocate(size_t bytes) {
+// Allocators for MIDL [out] heap params (rpcdce.h aliases MIDL_user_* to these
+// lowercase names; do NOT define the uppercase form as well -- C2084).
+void* __RPC_USER midl_user_allocate(size_t bytes) {
   return malloc(bytes);
 }
-void __RPC_USER MIDL_user_free(void* p) {
+void __RPC_USER midl_user_free(void* p) {
   free(p);
 }
 

@@ -210,13 +210,8 @@ void __RPC_USER midl_user_free(void* p) {
   if (p)
     HeapFree(GetProcessHeap(), 0, p);
 }
-// Server-side allocators used while marshalling replies.
-void* __RPC_USER MIDL_user_allocate(size_t bytes) {
-  return midl_user_allocate(bytes);
-}
-void __RPC_USER MIDL_user_free(void* p) {
-  midl_user_free(p);
-}
+// NOTE: MIDL_user_allocate/free are macros aliasing midl_user_* in rpcdce.h;
+// defining them again here would be a duplicate definition (C2084).
 
 // ---- security callback ----------------------------------------------------
 // Runs on a NEW client / new interface use, NOT for every call. Must therefore
