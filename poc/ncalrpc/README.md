@@ -327,6 +327,21 @@ identical to a hardened enterprise host. Treat "works as standard user on the
 runner" as necessary-but-not-sufficient evidence for production; the school-machine
 recheck is a separate, source-level build from this branch.
 
+## Verified status (from GitHub Actions)
+
+- Build: `midl → cl → link` green on windows-2022; MIDL emitted
+  `WeaselRpcPoc.h/.{c,s}` + V2 stub, all compiled and linked into three exes.
+- Standard-user same-user suite: **19/19 PASS** under a real non-elevated
+  local account (R19 token-elevation check PASS; R1–R13, R15–R18, R20).
+- Cross-user: User B gets `RPC_S_ACCESS_DENIED` (`RPC_EXCEPTION code=0x5`,
+  exit 3) against User A's server — R14 PASS.
+- Perf (1000 pings, same runner): p50 ≈ 0.012 ms, p95 ≈ 0.014 ms, p99 ≈ 0.016 ms.
+
+Getting a non-admin process launched on the runner required three mechanisms in
+sequence; only `LogonUser + CreateProcessWithTokenW` succeeded after a
+`Start-Process -Credential` fallback (recorded in `runas_cplw.ps1`). This is
+runner-environment evidence, not a claim that every enterprise policy allows it.
+
 ## Verdict
 
 See the task's final report (delivered in the PR-less push summary). This README
