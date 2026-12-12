@@ -57,7 +57,10 @@ public static class LsaRights {
 
 # Get-LocalUser resolves the SID reliably; NTAccount(".\name") does not.
 $userObj = Get-LocalUser -Name $User -ErrorAction Stop
-$rc = [LsaRights]::AddBatchLogon($userObj.SID.GetBinaryForm())
+$sid = $userObj.SID
+$sidBytes = New-Object byte[] $sid.BinaryLength
+$sid.GetBinaryForm($sidBytes, 0)   # GetBinaryForm(byte[] buffer, int offset)
+$rc = [LsaRights]::AddBatchLogon($sidBytes)
 if ($rc -eq 0) {
     Write-Host "BATCHLOGON_GRANTED user=$User"
 } else {
