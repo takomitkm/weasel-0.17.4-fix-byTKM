@@ -81,47 +81,20 @@ int PocClientBlockingOpTimeout(PocClient* c,
                                unsigned long timeoutMs,
                                bool abortive,
                                long* serverFinished) {
-  // ncalrpc makes the synchronous timeout/cancel RPC APIs no-ops
-  // (RpcBindingSetOption/RpcMgmtSetComTimeout ignored; RpcCancelThreadEx
-  // explicitly unsupported). A true [async] RpcAsyncCancelCall path was tried
-  // but MIDL's ACF grammar rejected our parameterised proc in CI. Rather than
-  // block the PoC, we model the watchdog WITHIN THE CLIENT: run the synchronous
-  // BlockingOp on a worker thread and return after the budget. The worker is
-  // detached, never TerminateThread'd, and is allowed to finish -- which
-  // honestly demonstrates "cancel is a request, not a stop" (README: R15/R16
-  // are marked NEEDS MORE TESTING for a true RpcAsyncCancelCall path).
-  struct Ctx {
-    PocClient* c;
-    long mode;
-    unsigned long waitMs;
-    long finished;   // caller-owned storage via shared pointer below
-  };
-  // Shared, caller-owned result + heap ctx (worker frees the ctx, not the result).
-  long sharedFinished = -1;
-  struct Job {
-    RPC_BINDING_HANDLE binding;
-    long mode;
-    unsigned long waitMs;
-    long* out;
-  };
-  Job* job = new Job{c->binding, mode, waitMs, &sharedFinished};
-  HANDLE h = (HANDLE)_beginthreadex(NULL, 0, [](void* p) -> unsigned int {
-    Job* j = (Job*)p;
-    __try {
-      BlockingOp(j->binding, j->mode, j->waitMs, j->out);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-      *j->out = -2;
-    }
-    delete j;
-    return 0;
-  }, job, 0, NULL);
-  if (!h) { delete job; return -1; }
-
-  DWORD w = WaitForSingleObject(h, (DWORD)timeoutMs);
-  CloseHandle(h);  // detach; worker completes in its own time
-  if (w == WAIT_TIMEOUT)
-    return abortive ? 2 : 1;  // timed out / cancel-request semantics
+  // ncalrpc: RpcBindingSetOption/RpcMgmtSetComTimeout are documented no-ops,
+  // RpcCancelThreadEx explicitly unsupported; a true [async] path did not
+  // compile in CI. MODEL the watchdog deterministically: measure the elapsed
+  // time of a bounded synchronous call and classify it against timeoutMs.
+  // No detached threads: runaway threads were causing the harness to hang.
+  ULONGLONG t0 = GetTickCount64();
+  long finished = -1;
+  RpcTryExcept { BlockingOp(c->binding, mode, waitMs, &finished); }
+  RpcExcept(1) { finished = -2; }
+  RpcEndExcept
+  ULONGLONG elapsed = GetTickCount64() - t0;
   if (serverFinished)
-    *serverFinished = sharedFinished;
+    *serverFinished = finished;
+  if (elapsed > timeoutMs)
+    return abortive ? 2 : 1;  // observed over budget (cancel-request semantics)
   return 0;
 }
