@@ -1,7 +1,7 @@
 // client_lib.cpp -- implementation of PocClient helpers.
 #include "client_lib.h"
 #include "poc_common.h"
-#include "WeaselRpcPoc.h"   // generated: typed client stubs
+#include "WeaselRpcPoc.h"   // generated: typed client stubs (async)
 #include <stdio.h>
 #include <process.h>
 #include <string.h>
@@ -74,27 +74,70 @@ void PocClientClose(PocClient* c) {
   c->principal.clear();
 }
 
-// Async BlockingOp + watchdog so timeout/cancel actually works on ncalrpc.
+// TRUE asynchronous call: ncalrpc makes sync timeouts/cancels no-ops, so the
+// only supported way to bound/cancel is RPC async. Event notification +
+// client-side watchdog; abortive cancel returns immediately, non-abortive
+// cancel waits for the server (which may observe it via RpcServerTestCancel).
+// Returns: 0 completed, 1 non-abortive timeout/cancel, 2 abortive cancel,
+//          negative RPC error.
 int PocClientBlockingOpTimeout(PocClient* c,
                                long mode,
                                unsigned long waitMs,
                                unsigned long timeoutMs,
                                bool abortive,
                                long* serverFinished) {
-  // ncalrpc: RpcBindingSetOption/RpcMgmtSetComTimeout are documented no-ops,
-  // RpcCancelThreadEx explicitly unsupported; a true [async] path did not
-  // compile in CI. MODEL the watchdog deterministically: measure the elapsed
-  // time of a bounded synchronous call and classify it against timeoutMs.
-  // No detached threads: runaway threads were causing the harness to hang.
-  ULONGLONG t0 = GetTickCount64();
-  long finished = -1;
-  RpcTryExcept { BlockingOp(c->binding, mode, waitMs, &finished); }
-  RpcExcept(1) { finished = -2; }
-  RpcEndExcept
-  ULONGLONG elapsed = GetTickCount64() - t0;
   if (serverFinished)
-    *serverFinished = finished;
-  if (elapsed > timeoutMs)
-    return abortive ? 2 : 1;  // observed over budget (cancel-request semantics)
-  return 0;
+    *serverFinished = -1;
+  RPC_ASYNC_STATE as;
+  memset(&as, 0, sizeof(as));
+  RPC_STATUS st = RpcAsyncInitializeHandle(&as, sizeof(as));
+  if (st != RPC_S_OK)
+    return -(int)st;
+
+  as.NotificationType = RpcNotificationTypeEvent;
+  as.u.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+  if (!as.u.hEvent)
+    return -1;
+
+  long finished = -1;
+  DWORD callEx = 0;
+  RpcTryExcept {
+    // Generated async stub: (async, binding, mode, waitMs, out)
+    BlockingOp(&as, c->binding, mode, waitMs, &finished);
+  }
+  RpcExcept(1) {
+    callEx = RpcExceptionCode();
+  }
+  RpcEndExcept
+  if (callEx != 0) {
+    CloseHandle(as.u.hEvent);
+    return -(int)callEx;
+  }
+
+  DWORD wait = WaitForSingleObject(as.u.hEvent, (DWORD)timeoutMs);
+  int result = 0;
+  if (wait == WAIT_TIMEOUT) {
+    RpcAsyncCancelCall(&as, abortive ? TRUE : FALSE);
+    RPC_STATUS cst = RpcAsyncCompleteCall(&as, NULL);
+    if (cst == RPC_S_OK) {
+      if (serverFinished)
+        *serverFinished = finished;
+      result = 0;
+    } else {
+      result = abortive ? 2 : 1;
+    }
+  } else {
+    RPC_STATUS cst = RpcAsyncCompleteCall(&as, NULL);
+    if (cst == RPC_S_OK) {
+      if (serverFinished)
+        *serverFinished = finished;
+      result = 0;
+    } else if ((unsigned long)cst == RPC_S_CALL_CANCELLED) {
+      result = abortive ? 2 : 1;
+    } else {
+      result = -(int)cst;
+    }
+  }
+  CloseHandle(as.u.hEvent);
+  return result;
 }

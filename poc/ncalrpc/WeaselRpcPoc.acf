@@ -1,0 +1,19 @@
+// WeaselRpcPoc.acf -- application configuration for the PoC interface.
+//
+// Marks BlockingOp asynchronous so the generated client stub takes an
+// RPC_ASYNC_STATE* first parameter and the server manager receives it too
+// (RpcAsyncInitializeHandle / RpcAsyncCompleteCall / RpcAsyncCancelCall /
+// RpcServerTestCancel). All other procedures stay synchronous, preserving
+// Weasel's ProcessKeyEvent eat/ignore return semantics.
+//
+// CRITICAL (cost 15+ CI rounds): the interface block must NOT be terminated
+// with a semicolon after '}'. MIDL treats the block like the IDL interface
+// declaration (no trailing ';'); adding one yields
+//   error MIDL2025 : expecting an identifier near ";"
+// This matches the Microsoft "Declaring Asynchronous Functions" sample, whose
+// ACF body ends `interface X { [async] Func(); }` with no ';'.
+
+interface WeaselRpcPoc
+{
+    [async] BlockingOp();
+}

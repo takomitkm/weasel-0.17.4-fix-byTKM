@@ -410,43 +410,57 @@ void __RPC_USER PayloadProbe(handle_t hBinding,
   (void)data;
 }
 
-// BlockingOp manager. Synchronous: the client-side watchdog models timeout;
-// the generated stub's prototype is exactly this signature.
-void __RPC_USER BlockingOp(handle_t hBinding,
+// True asynchronous manager (ACF [async]): the runtime passes an RPC_ASYNC_STATE*
+// first. The manager decides when to complete or abort, and can observe client
+// cancellation with RpcServerTestCancel(RpcAsyncGetCallHandle(pAsync)).
+void __RPC_USER BlockingOp(RPC_ASYNC_STATE* pAsync,
+                           handle_t hBinding,
                            long mode,
                            unsigned long waitMs,
                            long* serverFinished) {
-  require_self_or_raise();
+  if (!client_is_self()) {
+    RpcAsyncAbortCall(pAsync, (unsigned long)RPC_S_ACCESS_DENIED);
+    return;
+  }
   *serverFinished = 0;
   switch (mode) {
     case POC_BLOCK_IMMEDIATE:
       *serverFinished = 1;
-      break;
+      RpcAsyncCompleteCall(pAsync, NULL);
+      return;
     case POC_BLOCK_HANG_IGNORE_CANCEL:
-      // Ignores cancel and sleeps; the client must cancel async to recover.
+      // Ignores cancellation and runs to completion: "cancel is a request".
       Sleep(waitMs);
       *serverFinished = 1;
-      break;
+      RpcAsyncCompleteCall(pAsync, NULL);
+      return;
     case POC_BLOCK_POLL_TESTCANCEL_ABORT: {
-      // In the synchronous form there is no RPC_ASYNC_STATE to pass to
-      // RpcServerTestCancel, so this mode simply models a cooperative worker:
-      // it sleeps the requested interval and reports completion. The
-      // client-side watchdog observes the timeout/cancel timing. A true
-      // RpcAsyncCancelCall + RpcServerTestCancel path is documented as
-      // NEEDS MORE TESTING in README (MIDL ACF [async] did not compile).
-      Sleep(waitMs);
+      // Cooperative: poll RpcServerTestCancel; abort as soon as the client
+      // cancels, without completing the operation.
+      ULONGLONG until = GetTickCount64() + waitMs;
+      while (GetTickCount64() < until) {
+        RPC_STATUS st = RpcServerTestCancel(RpcAsyncGetCallHandle(pAsync));
+        if (st == RPC_S_OK) {
+          // RPC_S_CALL_CANCELLED propagates to the client as the call's status.
+          RpcAsyncAbortCall(pAsync, (unsigned long)RPC_S_CALL_CANCELLED);
+          return;
+        }
+        Sleep(20);
+      }
       *serverFinished = 1;
-      break;
+      RpcAsyncCompleteCall(pAsync, NULL);
+      return;
     }
     case POC_BLOCK_HANG_COMPLETE_AFTER_CANCEL:
-      // Even after the client cancels, the server runs to completion: models
-      // "cancel != stop executing", so any effect here happens regardless.
+      // Client cancels, server finishes anyway and completes the call: models
+      // an effect that still happened despite cancellation.
       Sleep(waitMs);
       *serverFinished = 1;
-      break;
+      RpcAsyncCompleteCall(pAsync, NULL);
+      return;
     default:
-      *serverFinished = 0;
-      break;
+      RpcAsyncCompleteCall(pAsync, NULL);
+      return;
   }
 }
 

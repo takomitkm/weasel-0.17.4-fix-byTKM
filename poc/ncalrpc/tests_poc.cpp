@@ -381,6 +381,30 @@ int wmain(int argc, wchar_t** argv) {
     chk(L"R5-chain", chainOk, L"chain/text/commit broken");
   }
 
+  // ---- R21 (informational): mutual-auth expectations on ncalrpc ----
+  // Docs say ncalrpc supports mutual auth via WINNT + SPN + MUTUAL_AUTH in QOS,
+  // but warn NTLM may report success without truly authenticating the server.
+  // Record what happens with (a) the correct account principal and (b) a
+  // deliberately wrong principal. Not a gate: either outcome is evidence.
+  {
+    RpcServerIdentity id = {};
+    if (probe_ping(c.binding) == P_OK) {
+      QueryServerIdentity(c.binding, &id);
+      for (int variant = 0; variant < 2; ++variant) {
+        const wchar_t* spn = (variant == 0) ? id.userName : L"WRONG\Nobody";
+        PocClient m;
+        RPC_STATUS ost = PocClientOpen(&m, endpoint, spn);
+        int pres = -99;
+        if (ost == RPC_S_OK)
+          pres = (int)probe_ping(m.binding);
+        line(L"NOTE_MA variant=%d spn=%s open=%lu call=%d", variant, spn,
+             (unsigned long)ost, pres);
+        if (ost == RPC_S_OK)
+          PocClientClose(&m);
+      }
+    }
+  }
+
   // ---- R6 / R7: payload boundary ([range] + /robust) ----
   {
     // R6: legal max (4096 == POC_MAX_PAYLOAD_CHARS). Must reach the manager.
