@@ -20,40 +20,8 @@ manpages.altlinux.team+2
 ## **1. 实际上不需要 MIDL → PIDL 转换器**
 
 它们的关系是：
+<img width="786" height="603" alt="image" src="https://github.com/user-attachments/assets/f22a58d3-0f8b-428d-82d1-27aff595ca1b" />
 
-**共同的接口定义**
-
-`rime_rpc.idl`
-
-**Windows**
-
-MIDL
-
-MIDL-generated Stub
-
-Microsoft RPC Runtime
-
-`rpcrt4.dll`
-
-**ncalrpc**
-
-Windows 本机 IPC
-
-**Linux**
-
-PIDL
-
-PIDL-generated Stub
-
-Samba DCE/RPC Runtime
-
-`librpc`
-
-**UDS**
-
-Unix Domain Socket
-
-同一份 IDL · 同一套 RPC 接口契约 · 不同平台的原生 Runtime
 
 这里的关键是：Windows 使用 Microsoft RPC Runtime，Linux 使用 Samba 的 DCE/RPC 实现。两者都理解兼容的 DCE/RPC 和 NDR 协议。
 
